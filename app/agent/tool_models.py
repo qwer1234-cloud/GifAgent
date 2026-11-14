@@ -1,0 +1,91 @@
+"""Model-visible input schemas and the unified tool result envelope.
+
+These Pydantic models define exactly what the model may pass: strict
+positive integers (no bools/strings), no unknown fields, and never any
+namespace, request key, database path or config JSON.  Hidden context is
+supplied by the trusted host through :mod:`app.agent.tool_context`.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.task_engine.execution_models import MAX_ERROR_MESSAGE_CHARS
+
+TOOL_ENVELOPE_SCHEMA_VERSION = 1
+
+_MAX_ID_CHARS = 200
+
+
+class StartCollectionInput(BaseModel):
+    """Model-visible arguments of ``start_collection``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope_id: str = Field(min_length=1, max_length=_MAX_ID_CHARS)
+    max_videos: int | None = Field(default=None, ge=1, strict=True)
+    max_output_per_video: int | None = Field(default=None, ge=1, strict=True)
+
+
+class JobStatusInput(BaseModel):
+    """Model-visible arguments of ``get_job_status``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(min_length=1, max_length=64)
+    detail_limit: int = Field(default=20, ge=1, le=100, strict=True)
+    detail_offset: int = Field(default=0, ge=0, strict=True)
+
+
+class JobResultsInput(BaseModel):
+    """Model-visible arguments of ``get_job_results``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(min_length=1, max_length=64)
+    limit: int = Field(default=20, ge=1, le=100, strict=True)
+    offset: int = Field(default=0, ge=0, strict=True)
+
+
+def ok_envelope(data: dict[str, Any], *, operation_id: str | None = None) -> dict:
+    return {
+        "schema_version": TOOL_ENVELOPE_SCHEMA_VERSION,
+        "status": "ok",
+        "operation_id": operation_id,
+        "data": data,
+        "error": None,
+    }
+
+
+def pending_envelope(data: dict[str, Any], *, operation_id: str | None = None) -> dict:
+    return {
+        "schema_version": TOOL_ENVELOPE_SCHEMA_VERSION,
+        "status": "pending",
+        "operation_id": operation_id,
+        "data": data,
+        "error": None,
+    }
+
+
+def error_envelope(
+    code: str,
+    message: str,
+    *,
+    retryable: bool = False,
+    details: dict[str, Any] | None = None,
+) -> dict:
+    # Rejected or failed operations never leak an operation id.
+    return {
+        "schema_version": TOOL_ENVELOPE_SCHEMA_VERSION,
+        "status": "error",
+        "operation_id": None,
+        "data": None,
+        "error": {
+            "code": code,
+            "message": message[:MAX_ERROR_MESSAGE_CHARS],
+            "retryable": retryable,
+            "details": dict(details or {}),
+        },
+    }
