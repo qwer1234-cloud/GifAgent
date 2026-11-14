@@ -61,6 +61,10 @@ class StageRecord:
     clip_id: str | None
     status: JobStatus
     attempt_count: int
+    # v5: materialize-only result generation.  Explicitly incremented when
+    # a retry invalidates a previously committed result; never reset with
+    # attempt_count.  Non-materialize stages always stay 0.
+    result_generation: int = 0
 
 
 @dataclass(frozen=True)

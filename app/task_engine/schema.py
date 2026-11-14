@@ -7,7 +7,7 @@ from typing import Any
 from pathlib import Path
 
 DEFAULT_DB_PATH = "data/task_state.db"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _STATUS_CHECK = (
     "CHECK(status IN ('pending','leased','running','succeeded',"
@@ -277,6 +277,123 @@ def _migrate_task_schema(conn: sqlite3.Connection) -> None:
                 "(stage_id, artifact_kind) are not present on task_artifacts. "
                 "Manual intervention required."
             )
+
+    # ── v5: task execution scopes, submission dedup, result snapshots ──
+    if 5 not in applied:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _migrate_v5_task_execution(conn)
+            conn.execute(
+                "INSERT OR IGNORE INTO task_migrations (version, applied_at) VALUES (?, ?)",
+                (5, datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def _migrate_v5_task_execution(conn: sqlite3.Connection) -> None:
+    """v5: scope registry, submission dedup, result snapshots + new columns.
+
+    Every statement below is a fixed module-level literal and the
+    identifiers are constants, never external input.
+    ``ALTER TABLE ADD COLUMN`` cannot be parameterized in SQLite, so each
+    column is added literally after an explicit ``PRAGMA table_info``
+    membership check.
+
+    - ``task_jobs.initialization_state``: legacy/uninitialized/complete;
+      legacy rows are never back-filled or inferred.
+    - ``task_jobs.last_error_json``: job-level (initialization) errors.
+    - ``task_stages.result_generation``: materialize-only generation.
+    - Historical snapshots are immutable and never cascade-deleted.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_execution_scopes (
+            namespace TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            scope_revision INTEGER NOT NULL CHECK(scope_revision > 0),
+            snapshot_json TEXT NOT NULL,
+            scope_digest TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (namespace, scope_id, scope_revision)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_submission_requests (
+            namespace TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            operation_id TEXT NOT NULL UNIQUE,
+            request_digest TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            scope_revision INTEGER NOT NULL,
+            normalized_request_json TEXT NOT NULL,
+            input_contract_version INTEGER NOT NULL,
+            job_id TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (namespace, request_key),
+            FOREIGN KEY (job_id) REFERENCES task_jobs(job_id),
+            FOREIGN KEY (namespace, scope_id, scope_revision)
+                REFERENCES task_execution_scopes(namespace, scope_id, scope_revision)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_result_snapshots (
+            stage_id TEXT NOT NULL,
+            generation INTEGER NOT NULL CHECK(generation >= 0),
+            job_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            result_bytes BLOB NOT NULL,
+            result_sha256 TEXT NOT NULL,
+            result_size INTEGER NOT NULL,
+            manifest_bytes BLOB NOT NULL,
+            manifest_sha256 TEXT NOT NULL,
+            manifest_size INTEGER NOT NULL,
+            format_version INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (stage_id, generation),
+            FOREIGN KEY (stage_id) REFERENCES task_stages(stage_id),
+            FOREIGN KEY (job_id) REFERENCES task_jobs(job_id),
+            FOREIGN KEY (video_id) REFERENCES task_videos(video_id)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_submission_requests_scope "
+        "ON task_submission_requests(namespace, scope_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_result_snapshots_job_video "
+        "ON task_result_snapshots(job_id, video_id)"
+    )
+
+    job_cols = {
+        r[1] for r in conn.execute("PRAGMA table_info(task_jobs)").fetchall()
+    }
+    if "initialization_state" not in job_cols:
+        conn.execute(
+            "ALTER TABLE task_jobs ADD COLUMN initialization_state "
+            "TEXT NOT NULL DEFAULT 'legacy'"
+        )
+    if "last_error_json" not in job_cols:
+        conn.execute(
+            "ALTER TABLE task_jobs ADD COLUMN last_error_json TEXT"
+        )
+
+    stage_cols = {
+        r[1] for r in conn.execute("PRAGMA table_info(task_stages)").fetchall()
+    }
+    if "result_generation" not in stage_cols:
+        conn.execute(
+            "ALTER TABLE task_stages ADD COLUMN result_generation "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def _drop_index_if_exists(conn: sqlite3.Connection, index_name: str) -> None:

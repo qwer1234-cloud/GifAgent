@@ -60,6 +60,9 @@ class StageContext:
     config: dict[str, Any]
     stage_id: str = ""
     inputs: dict[str, tuple[ArtifactRef, ...]] | None = None
+    # v5: materialize-only result generation mirror of StageRecord; older
+    # constructors keep working via the default 0.
+    result_generation: int = 0
 
 
 class StageAdapter(Protocol):

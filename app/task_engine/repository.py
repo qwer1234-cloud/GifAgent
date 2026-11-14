@@ -77,6 +77,7 @@ def _stage_record(row: sqlite3.Row) -> StageRecord:
         clip_id=row["clip_id"],
         status=row["status"],
         attempt_count=row["attempt_count"],
+        result_generation=row["result_generation"] or 0,
     )
 
 
