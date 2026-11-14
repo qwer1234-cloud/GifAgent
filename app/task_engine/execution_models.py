@@ -292,7 +292,7 @@ class ResultPage:
     results_complete: bool
     total: int
     items: tuple[ResultItem, ...]
-    issues: tuple[str, ...]
+    issues: tuple[dict, ...]
     result_snapshot_id: str
     next_offset: int | None
     limit: int

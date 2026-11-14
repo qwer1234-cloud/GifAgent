@@ -19,13 +19,16 @@ from app.task_engine.execution_models import (
     ERROR_IDEMPOTENCY_CONFLICT,
     ERROR_INTERNAL_ERROR,
     ERROR_INVALID_ARGUMENT,
+    ERROR_JOB_NOT_FOUND,
     ERROR_SCOPE_DENIED,
     ERROR_SCOPE_NOT_FOUND,
     ERROR_STORAGE_INTEGRITY_ERROR,
     AccessContext,
     ExecutionError,
+    JobStatusView,
     LegacySubmissionRequest,
     PreparedSubmission,
+    ResultPage,
     ScopeSnapshot,
     StartCollectionRequest,
     SubmissionContext,
@@ -186,6 +189,67 @@ class TaskExecutionService:
             raise self._conflict_error(access.namespace, exc) from exc
         except sqlite3.Error as exc:
             raise _map_sqlite_error(exc) from exc
+
+    # ------------------------------------------------------------------
+    # Authorized status/result queries (design §6.2/§6.3).
+    # ------------------------------------------------------------------
+
+    def get_job_status(
+        self,
+        job_id: str,
+        access: AccessContext,
+        *,
+        detail_limit: int = 20,
+        detail_offset: int = 0,
+    ) -> JobStatusView:
+        self._authorize_job(job_id, access)
+        from app.task_engine.result_reader import build_status_view
+
+        return build_status_view(
+            self._repo.conn,
+            job_id,
+            detail_limit=detail_limit,
+            detail_offset=detail_offset,
+        )
+
+    def get_job_results(
+        self,
+        job_id: str,
+        access: AccessContext,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> ResultPage:
+        self._authorize_job(job_id, access)
+        from app.task_engine.result_reader import JobResultReader
+
+        reader = JobResultReader(self._repo)
+        return reader.read(job_id, limit=limit, offset=offset)
+
+    def _authorize_job(self, job_id: str, access: AccessContext) -> None:
+        """Authorization precedes any lookup.
+
+        Unknown jobs, other namespaces, jobs without a tool submission
+        record and revoked scopes all return the same JOB_NOT_FOUND so
+        existence is never leaked.
+        """
+        _validate_namespace(access.namespace)
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ExecutionError(
+                ERROR_JOB_NOT_FOUND, "job not found",
+            )
+        row = self._repo.conn.execute(
+            "SELECT namespace, scope_id FROM task_submission_requests "
+            "WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise ExecutionError(ERROR_JOB_NOT_FOUND, "job not found")
+        if (
+            row["namespace"] != access.namespace
+            or row["scope_id"] not in access.allowed_scope_ids
+        ):
+            raise ExecutionError(ERROR_JOB_NOT_FOUND, "job not found")
 
     # ------------------------------------------------------------------
     # Internals
