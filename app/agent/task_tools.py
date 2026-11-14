@@ -194,6 +194,13 @@ def _invoke_start_collection(connection_factory, context_provider, tool_input):
     )
 
     def _action(service, context):
+        if context.submission is None:
+            # Submitting needs the durable request key binding; the read
+            # tools work with a read-only authorization context.
+            return error_envelope(
+                ERROR_INVALID_ARGUMENT,
+                "submission context is required to start a collection",
+            )
         try:
             result = service.start_collection(request, context.submission)
         except (RuntimeError, ValueError) as exc:
@@ -286,7 +293,8 @@ def _run_with_context(connection_factory, context_provider, tool_input, action):
     Every failure mode — context resolution, connection creation,
     repository/service execution and close — is converted into the
     unified JSON-serializable envelope; no raw exception escapes the
-    tool.
+    tool.  Only ``start_collection`` requires a submission binding;
+    the read tools need just the current authorization.
     """
     try:
         context = context_provider(tool_input)
@@ -296,11 +304,6 @@ def _run_with_context(connection_factory, context_provider, tool_input, action):
         return error_envelope(
             ERROR_INVALID_ARGUMENT,
             "tool context provider did not return a ToolContext",
-        )
-    if context.submission is None:
-        return error_envelope(
-            ERROR_INVALID_ARGUMENT,
-            "submission context is required for this call",
         )
     try:
         conn = connection_factory()

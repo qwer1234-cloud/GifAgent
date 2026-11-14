@@ -357,6 +357,57 @@ def test_missing_submission_context_rejected(tmp_path):
     repo.conn.close()
 
 
+def test_read_only_context_can_query_without_submission(tmp_path):
+    """The read tools need only the current authorization: a host context
+    without a submission binding can query status and results, while
+    start_collection still requires the submission binding."""
+    tools, snapshot, _ = _make_tools(tmp_path)
+    access = AccessContext(namespace="ns-a", allowed_scope_ids=frozenset({"scope-1"}))
+
+    def _full_provider(tool_input):
+        return ToolContext(
+            access=access,
+            submission=SubmissionContext(access=access, request_key="rk-ro"),
+        )
+
+    full_tools = build_task_tools(
+        lambda: connect_task_db(tmp_path / "ns-a-scope-1.sqlite"), _full_provider
+    )
+    started = _tool_map(full_tools)["start_collection"].invoke(
+        {"scope_id": snapshot.scope_id}
+    )
+    assert started["status"] == "pending"
+    job_id = started["data"]["job_id"]
+
+    def _read_only_provider(tool_input):
+        # Read-only host context: no submission binding at all.
+        return ToolContext(access=access, submission=None)
+
+    read_tools = build_task_tools(
+        lambda: connect_task_db(tmp_path / "ns-a-scope-1.sqlite"),
+        _read_only_provider,
+    )
+    status = _tool_map(read_tools)["get_job_status"].invoke({"job_id": job_id})
+    assert status["status"] == "ok"
+    assert status["data"]["job_id"] == job_id
+
+    results = _tool_map(read_tools)["get_job_results"].invoke({"job_id": job_id})
+    assert results["status"] == "ok"
+    assert results["data"]["total"] == 0
+
+    # Unknown job still reports the unified not-found envelope.
+    unknown = _tool_map(read_tools)["get_job_status"].invoke({"job_id": "missing"})
+    assert unknown["status"] == "error"
+    assert unknown["error"]["code"] == "JOB_NOT_FOUND"
+
+    # ... but submitting still requires the submission binding.
+    denied = _tool_map(read_tools)["start_collection"].invoke(
+        {"scope_id": snapshot.scope_id}
+    )
+    assert denied["status"] == "error"
+    assert denied["error"]["code"] == "INVALID_ARGUMENT"
+
+
 def test_config_preparation_failure_maps_to_config_unavailable(
     tmp_path, monkeypatch
 ):

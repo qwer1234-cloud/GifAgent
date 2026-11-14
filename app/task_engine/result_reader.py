@@ -260,13 +260,15 @@ def _read_video_snapshot(
             )
             return None
         return _read_legacy_artifact_fallback(
-            conn, job_id, video_id, stage_row, issues
+            conn, job_id, video_id, stage_row, issues, running_total
         )
 
     result_size = int(row["result_size"] or 0)
     manifest_size = int(row["manifest_size"] or 0)
     combined = result_size + manifest_size
-    if combined > MAX_JOB_SNAPSHOT_BYTES:
+    # Cumulative per-job limit: checked BEFORE loading any blob, on the
+    # recorded sizes only (never after a full load).
+    if running_total[0] + combined > MAX_JOB_SNAPSHOT_BYTES:
         issues.append(
             {
                 "code": ERROR_RESULT_TOO_LARGE,
@@ -373,6 +375,7 @@ def _read_legacy_artifact_fallback(
     video_id: str,
     stage_row: sqlite3.Row,
     issues: list[dict[str, Any]],
+    running_total: list[int] | None = None,
 ) -> _VideoSnapshot | None:
     """Legacy jobs only: read the registered result artifact file.
 
@@ -393,6 +396,23 @@ def _read_legacy_artifact_fallback(
                 "code": ERROR_RESULT_UNAVAILABLE,
                 "video_id": video_id,
                 "message": "legacy job has no registered result artifact",
+            }
+        )
+        return None
+    # Cumulative per-job limit also applies to legacy file reads, checked
+    # via stat before loading.
+    try:
+        file_size = os.stat(art["path"]).st_size
+    except OSError:
+        file_size = 0
+    if running_total is not None and running_total[0] + file_size > (
+        MAX_JOB_SNAPSHOT_BYTES
+    ):
+        issues.append(
+            {
+                "code": ERROR_RESULT_TOO_LARGE,
+                "video_id": video_id,
+                "message": "job snapshot read exceeds the 64 MiB cumulative limit",
             }
         )
         return None

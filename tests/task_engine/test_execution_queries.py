@@ -443,6 +443,107 @@ def test_missing_media_keeps_results_complete(tmp_path):
     assert page.issues == ()
 
 
+def test_cumulative_64mib_limit_enforced_across_videos(tmp_path):
+    """Individually legal snapshots that jointly exceed the 64 MiB per-job
+    cumulative limit stop loading before any oversized blob is read."""
+    harness = QueryHarness(tmp_path)
+    conn = harness.conn
+    export_root = harness.export_base / "adaptive_test"
+
+    # Five videos, each with a legal (<16 MiB per file) snapshot pair whose
+    # combined size exceeds the 64 MiB per-job cumulative limit.
+    for i in (3, 4, 5):
+        video_id = f"video-{i}"
+        video_path = harness.source_dir / f"{i}.mp4"
+        video_path.write_bytes(b"pad-video")
+        conn.execute(
+            "INSERT INTO task_videos (video_id, job_id, path, fingerprint, "
+            "status, created_at, updated_at) VALUES (?, 'job-1', ?, 'fp', "
+            "'running', ?, ?)",
+            (video_id, str(video_path), harness.now_iso, harness.now_iso),
+        )
+
+    padding = "x" * (14 * 1024 * 1024)
+    for video_id in ("video-1", "video-2", "video-3", "video-4", "video-5"):
+        gif = export_root / video_id / "c.gif"
+        gif.parent.mkdir(parents=True, exist_ok=True)
+        gif.write_bytes(b"GIF89a-pad")
+        result_doc = {
+            "schema_version": 1,
+            "stage": "materialize",
+            "video_name": video_id,
+            "video_path": str(harness.videos.get(video_id, {"path": ""})["path"]),
+            "formal_export_dir": str(export_root / video_id),
+            "gif_count": 1,
+            "succeeded": [
+                {
+                    "clip_id": f"c-{video_id}",
+                    "formal_path": str(gif),
+                    "sha256": hashlib.sha256(gif.read_bytes()).hexdigest(),
+                    "start_ts": 0.0,
+                    "end_ts": 1.0,
+                    "gif_name": "c.gif",
+                    "size_bytes": gif.stat().st_size,
+                }
+            ],
+            "failed": [],
+            "cancelled": [],
+            "gif_clip_terminal_statuses": [],
+            # Legal metadata padding that stays under the 16 MiB per-file
+            # cap while pushing the per-job total over 64 MiB.
+            "padding": padding,
+        }
+        manifest_doc = {
+            "schema_version": 1,
+            "stage": "materialize",
+            "gif_count": 1,
+            "failed_count": 0,
+            "cancelled_count": 0,
+            "formal_export_dir": str(export_root / video_id),
+            "output_key": "materialize",
+        }
+        result_bytes = json.dumps(result_doc).encode("utf-8")
+        manifest_bytes = json.dumps(manifest_doc).encode("utf-8")
+        assert len(result_bytes) <= 16 * 1024 * 1024
+        conn.execute(
+            "INSERT INTO task_stages (stage_id, video_id, stage_name, clip_id, "
+            "input_key, status, attempt_count, created_at, updated_at) "
+            "VALUES (?, ?, 'materialize', NULL, 'from:gif_clip', 'succeeded', "
+            "1, ?, ?)",
+            (f"stage-{video_id}", video_id, harness.now_iso, harness.now_iso),
+        )
+        conn.execute(
+            "INSERT INTO task_result_snapshots (stage_id, generation, job_id, "
+            "video_id, result_bytes, result_sha256, result_size, "
+            "manifest_bytes, manifest_sha256, manifest_size, format_version, "
+            "outcome, created_at) VALUES (?, 0, 'job-1', ?, ?, ?, ?, ?, ?, ?, "
+            "1, 'succeeded', ?)",
+            (
+                f"stage-{video_id}",
+                video_id,
+                result_bytes,
+                hashlib.sha256(result_bytes).hexdigest(),
+                len(result_bytes),
+                manifest_bytes,
+                hashlib.sha256(manifest_bytes).hexdigest(),
+                len(manifest_bytes),
+                harness.now_iso,
+            ),
+        )
+    conn.commit()
+
+    page = harness.service().get_job_results("job-1", _authorized_access())
+    # Four videos load (4 x ~14 MiB < 64 MiB); the fifth exceeds the
+    # cumulative cap and is skipped WITHOUT loading its blobs.
+    assert page.total == 4
+    codes = {issue["code"] for issue in page.issues}
+    assert "RESULT_TOO_LARGE" in codes
+    skipped = [i for i in page.issues if i["code"] == "RESULT_TOO_LARGE"]
+    assert skipped and skipped[0].get("video_id") == "video-2"
+    assert page.results_complete is False
+    assert page.job_status == "running"
+
+
 def test_media_stat_refusal_lists_issue(tmp_path, monkeypatch):
     harness = QueryHarness(tmp_path)
     harness.commit_materialize("video-1")

@@ -148,3 +148,16 @@ Review 顺带指出的测试缺陷（`test_optional_dependency.py` 顺序依赖�
 - `pytest tests/agent -q` → **16 passed**（含两条真实媒体链路；`scripts/demo_task_tools.py --synthetic` 亦复验通过）。
 - 全套 `pytest tests/ -q` → **`2 failed, 2792 passed, 2 skipped`**（失败项仍为 Agent.md 既有基线故障：`test_preview_does_not_publish`、FTS rebuild 契约；无新增故障）。
 - `compileall -q app scripts tests` 与 `git diff --check` → 通过。
+
+## 9. Review 第二轮修复（2026-11-14）
+
+复审发现 2 个 P2 回归，均已修复并附专项回归测试：
+
+1. **[P2] 查询工具错误地强制要求提交上下文** — 上一轮把 `context.submission` 校验放进了公共边界 `_run_with_context`，导致合法的只读 `ToolContext(access, submission=None)` 无法使用两个查询工具。修复：校验移回 `start_collection` 的动作内（提交需要持久化请求键绑定；读取只需当前授权）。回归：`test_read_only_context_can_query_without_submission`（只读上下文查询 status/results 正常、未知 job 报 JOB_NOT_FOUND、start_collection 仍拒绝）。
+2. **[P2] 整个任务的 64 MiB 累计读取上限失效** — 上一轮重写时遗漏了 `running_total[0]`，只检查当前视频的 `result_size + manifest_size`。修复：恢复 `running_total[0] + combined > MAX_JOB_SNAPSHOT_BYTES` 检查（基于记录大小、在加载任何 BLOB 之前）；legacy 文件回退路径也补上 stat 前置的累计检查。回归：`test_cumulative_64mib_limit_enforced_across_videos`（5 份单份合规、累计约 73 MiB 的快照 → 前 4 份加载、第 5 份以 `RESULT_TOO_LARGE` 跳过且 total=4、results_complete=false）。
+
+### 9.1 第二轮修复运行结果
+
+- `pytest tests/task_engine tests/agent -q` → **546 passed**（含全部专项与真实媒体链路）。
+- `mypy app/services` → **Success: no issues found in 64 source files**。
+- 全套 `pytest tests/ -q` → **`2 failed, 2794 passed, 2 skipped`**（失败项仍为 Agent.md 既有基线故障：`test_preview_does_not_publish`、FTS rebuild 契约；无新增故障）。
