@@ -498,6 +498,37 @@ uv run pytest -q tests/test_config_help_annotations.py tests/test_adaptive_confi
 | GET | `/api/tasks/events` | (Phase 1) 按事件 ID 增量读取任务事件 |
 | GET | `/api/tasks/attention` | (Phase 1) 列出需要人工关注的任务 |
 
+### 任务级 LangChain 工具（2026-11-14，可选依赖）
+
+任务引擎暴露三个可被 LangChain 直接调用的任务工具（完整 Agent 留后续阶段）：
+
+| 工具 | 作用 |
+|------|------|
+| `start_collection` | 通过宿主登记的 `scope_id` 提交采集作业，幂等返回已持久化 `job_id`/`operation_id` |
+| `get_job_status` | 查询执行状态、阶段统计、初始化错误与进度（`job_initialized` 仅来自严格初始化 complete） |
+| `get_job_results` | 查询正式发布的 GIF 结果元数据（快照校验、完整性、媒体可用性），媒体删除后仍可查询 |
+
+使用方式：
+
+```bash
+uv sync --group agent            # 安装可选 langchain-core（API/Worker 导入路径不需要它）
+uv run python scripts/demo_task_tools.py --synthetic   # 全隔离演示（临时库 + 合成视频 + 受控 stub）
+```
+
+```python
+from app.agent.task_tools import build_task_tools
+
+tools = build_task_tools(
+    connection_factory=lambda: connect_task_db(db_path),
+    context_provider=lambda tool_input: ToolContext(
+        access=AccessContext(namespace=..., allowed_scope_ids=frozenset({...})),
+        submission=SubmissionContext(access=..., request_key=...),
+    ),
+)
+```
+
+要点：scope 由可信宿主预先登记（源目录、冻结清单、`adaptive.clear_output_dir` 强制 false、冻结基准配置）；`namespace`/`request_key` 由宿主隐藏注入，模型参数永不是授权来源；同键重放返回同一 job（含终态），不同参数报 `IDEMPOTENCY_CONFLICT`；跨入口（HTTP API/工具/Quality Lab）按规范化路径做活动范围交集，部分交叠从允许变为 409/`ACTIVE_JOB_CONFLICT`；materialize 结果按 generation 持久快照，删除源/导出/工作目录后元数据仍可查询。验收证据见 `docs/reports/2026-11-14-task-level-langchain-tools-validation.md`。
+
 ---
 
 ## 架构概览

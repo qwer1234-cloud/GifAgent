@@ -163,7 +163,7 @@ class LegacySubmissionRequest:
     """Legacy HTTP API submission: no idempotency context."""
 
     directory: str
-    config_json: dict
+    config_json: dict[str, Any]
     video_paths: list[str] | None
     limit: int
     extensions: str
@@ -184,7 +184,7 @@ class ScopeSnapshot:
     directory: str
     video_paths: tuple[str, ...]
     extensions: tuple[str, ...]
-    base_config: dict
+    base_config: dict[str, Any]
     max_output_per_video: int
     scope_digest: str = ""
 
@@ -292,7 +292,7 @@ class ResultPage:
     results_complete: bool
     total: int
     items: tuple[ResultItem, ...]
-    issues: tuple[dict, ...]
+    issues: tuple[dict[str, Any], ...]
     result_snapshot_id: str
     next_offset: int | None
     limit: int

@@ -251,6 +251,17 @@ class TaskExecutionService:
         ):
             raise ExecutionError(ERROR_JOB_NOT_FOUND, "job not found")
 
+    def get_job_operation_id(
+        self, job_id: str, access: AccessContext
+    ) -> str | None:
+        """Return the persisted logical operation id for an authorized job."""
+        self._authorize_job(job_id, access)
+        row = self._repo.conn.execute(
+            "SELECT operation_id FROM task_submission_requests WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+        return row["operation_id"] if row is not None else None
+
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------

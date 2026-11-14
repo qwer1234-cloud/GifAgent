@@ -214,14 +214,15 @@ def _parse_json(data: bytes) -> dict[str, Any]:
 
 
 def _validate_result_structure(
-    doc: dict[str, Any], context: StageContext
+    doc: dict[str, Any], context: StageContext | None
 ) -> int:
     """Validate a materialize result document.
 
     v1: ``schema_version == 1`` and ``stage == "materialize"``.
     v0: legacy documents without a schema_version (missing entry sizes
     become ``None``).  Unknown versions are rejected.  Returns the
-    format version for the snapshot row.
+    format version for the snapshot row.  ``context`` supplies the
+    frozen export root for the controlled-path check at write time.
     """
     raw_version = doc.get("schema_version")
     if raw_version is None:
@@ -310,6 +311,7 @@ def _validate_result_structure(
 
         start_ts = entry.get("start_ts")
         end_ts = entry.get("end_ts")
+        values: list[float] = []
         for ts in (start_ts, end_ts):
             if isinstance(ts, bool) or not isinstance(ts, (int, float)):
                 raise ExecutionError(
@@ -317,13 +319,15 @@ def _validate_result_structure(
                     f"materialize succeeded entry {clip_id!r} needs numeric "
                     "timestamps",
                 )
-            if not math.isfinite(float(ts)):
-                raise ExecutionError(
-                    ERROR_RESULT_INTEGRITY_ERROR,
-                    f"materialize succeeded entry {clip_id!r} timestamps must "
-                    "be finite",
-                )
-        if float(start_ts) < 0 or float(end_ts) < float(start_ts):
+            values.append(float(ts))
+        start_value, end_value = values
+        if not math.isfinite(start_value) or not math.isfinite(end_value):
+            raise ExecutionError(
+                ERROR_RESULT_INTEGRITY_ERROR,
+                f"materialize succeeded entry {clip_id!r} timestamps must "
+                "be finite",
+            )
+        if start_value < 0 or end_value < start_value:
             raise ExecutionError(
                 ERROR_RESULT_INTEGRITY_ERROR,
                 f"materialize succeeded entry {clip_id!r} has an invalid "

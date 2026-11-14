@@ -11,6 +11,7 @@ from app.task_engine.models import (
     ArtifactRef,
     CreateJob,
     JobRecord,
+    JobStatus,
     RetryPolicy,
     StageError,
     StageName,
@@ -25,6 +26,7 @@ from app.task_engine.execution_models import (
     ExecutionError,
     PreparedJob,
     PreparedSubmission,
+    PreparedVideo,
     StaleResultError,
     SubmissionResult,
 )
@@ -135,7 +137,7 @@ class TaskRepository:
         return JobRecord(
             job_id=result.job_id,
             directory=command.directory,
-            status=result.job_status,
+            status=cast(JobStatus, result.job_status),
         )
 
     def assert_no_active_overlap(

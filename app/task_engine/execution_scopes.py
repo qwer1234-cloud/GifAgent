@@ -205,12 +205,12 @@ def _normalize_snapshot(snapshot: ScopeSnapshot) -> dict[str, Any]:
     _require_positive_int(base_max_output, "base_config adaptive.max_output")
 
     if snapshot.max_output_per_video is None:
-        limit = int(base_max_output)
+        limit = int(str(base_max_output))
     else:
         limit = _require_positive_int(
             snapshot.max_output_per_video, "max_output_per_video"
         )
-        if int(base_max_output) > limit:
+        if int(str(base_max_output)) > limit:
             raise ExecutionError(
                 ERROR_INVALID_ARGUMENT,
                 "base_config adaptive.max_output exceeds the registered "
@@ -325,7 +325,7 @@ def load_scope(
                 ERROR_SCOPE_NOT_FOUND,
                 f"scope {scope_id!r} is not registered in namespace {namespace!r}",
             )
-        revision = int(row["max_rev"])
+        revision = int(str(row["max_rev"]))
 
     row = conn.execute(
         "SELECT snapshot_json, scope_digest FROM task_execution_scopes "

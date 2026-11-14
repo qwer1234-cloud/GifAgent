@@ -228,7 +228,8 @@ def _invoke_get_job_status(connection_factory, context_provider, tool_input):
             detail_limit=validated.detail_limit,
             detail_offset=validated.detail_offset,
         )
-        return ok_envelope(_status_data(view))
+        operation_id = service.get_job_operation_id(validated.job_id, context.access)
+        return ok_envelope(_status_data(view), operation_id=operation_id)
 
     return _run_with_context(
         connection_factory, context_provider, tool_input, _action
@@ -247,7 +248,8 @@ def _invoke_get_job_results(connection_factory, context_provider, tool_input):
             limit=validated.limit,
             offset=validated.offset,
         )
-        return ok_envelope(_results_data(page))
+        operation_id = service.get_job_operation_id(validated.job_id, context.access)
+        return ok_envelope(_results_data(page), operation_id=operation_id)
 
     return _run_with_context(
         connection_factory, context_provider, tool_input, _action
