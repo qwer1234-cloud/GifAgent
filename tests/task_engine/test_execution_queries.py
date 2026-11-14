@@ -366,6 +366,57 @@ def test_corrupt_snapshot_is_not_missing_media(tmp_path):
     assert page.job_status == "running"  # job status preserved
 
 
+def test_corrupt_manifest_snapshot_is_integrity_error(tmp_path):
+    """A damaged manifest must fail verification, never stay 'verified'."""
+    harness = QueryHarness(tmp_path)
+    harness.commit_materialize("video-1")
+    harness.conn.execute(
+        "UPDATE task_result_snapshots SET manifest_bytes=x'7b2262726f6b656e223a31' "
+        "WHERE stage_id='stage-video-1'"
+    )
+    harness.conn.commit()
+
+    page = harness.service().get_job_results("job-1", _authorized_access())
+    codes = {issue["code"] for issue in page.issues}
+    assert "RESULT_INTEGRITY_ERROR" in codes
+    assert page.total == 0
+    assert all(item.integrity != "verified" for item in page.items)
+    assert page.results_complete is False
+    assert page.job_status == "running"
+
+
+def test_manifest_count_drift_reported_as_integrity_error(tmp_path):
+    """Stored bytes whose manifest counts disagree with the result are a
+    cross-file integrity error, even though each hash matches its record."""
+    harness = QueryHarness(tmp_path)
+    harness.commit_materialize("video-1")
+    row = harness.conn.execute(
+        "SELECT result_bytes, manifest_bytes FROM task_result_snapshots "
+        "WHERE stage_id='stage-video-1'"
+    ).fetchone()
+    result_doc = json.loads(bytes(row["result_bytes"]).decode("utf-8"))
+    manifest_doc = json.loads(bytes(row["manifest_bytes"]).decode("utf-8"))
+    manifest_doc["gif_count"] = 999
+    import hashlib as _hashlib
+
+    new_manifest = json.dumps(manifest_doc).encode("utf-8")
+    harness.conn.execute(
+        "UPDATE task_result_snapshots SET manifest_bytes=?, manifest_sha256=?, "
+        "manifest_size=? WHERE stage_id='stage-video-1'",
+        (
+            new_manifest,
+            _hashlib.sha256(new_manifest).hexdigest(),
+            len(new_manifest),
+        ),
+    )
+    harness.conn.commit()
+
+    page = harness.service().get_job_results("job-1", _authorized_access())
+    codes = {issue["code"] for issue in page.issues}
+    assert "RESULT_INTEGRITY_ERROR" in codes
+    assert page.total == 0
+
+
 def test_missing_snapshot_strict_job_reports_unavailable(tmp_path):
     harness = QueryHarness(tmp_path)
     harness.commit_materialize("video-1")

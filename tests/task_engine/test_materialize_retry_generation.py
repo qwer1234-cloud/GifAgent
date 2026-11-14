@@ -496,3 +496,166 @@ def test_new_generation_same_path_reregisters_after_invalidation(tmp_path):
     assert row["result_generation"] == 1
     generations = [r["generation"] for r in harness.snapshot_rows()]
     assert generations == [0, 1]
+
+
+# ---------------------------------------------------------------------------
+# P1 regression: a real retry clears the lease AND bumps the generation;
+# an in-flight old execution must terminate instead of re-running.
+# ---------------------------------------------------------------------------
+
+
+class _CountingAdapter:
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls = 0
+
+    @property
+    def name(self):
+        return self._inner.name
+
+    @property
+    def version(self):
+        return self._inner.version
+
+    def run(self, context):
+        self.calls += 1
+        return self._inner.run(context)
+
+
+def _trigger_real_retry(harness) -> None:
+    """Perform a genuine retry: failed clip + retry command consumed by
+    advance_job, which clears the materialize lease and bumps generation."""
+    harness.set_clip_status("clip-B", "needs_attention")
+    harness.repo.append_command("job-1", "retry", {})
+    advance_job(harness.repo, "job-1")
+
+
+def test_real_retry_terminates_inflight_execution(tmp_path, monkeypatch):
+    """A retry arriving mid-execution ends the stale run: the adapter is
+    never invoked against the outdated context and nothing is committed."""
+    harness = Harness(tmp_path)
+    adapter = _CountingAdapter(harness.build_result_pair())
+    harness.worker._adapters["materialize"] = adapter
+
+    invalidated = {"n": 0}
+    original_build = harness.worker._build_context
+
+    def build_then_invalidate(stage):
+        context = original_build(stage)
+        if invalidated["n"] == 0:
+            invalidated["n"] = 1
+            _trigger_real_retry(harness)
+        return context
+
+    monkeypatch.setattr(harness.worker, "_build_context", build_then_invalidate)
+
+    result = harness.worker.run_once(now=T0)
+    assert result is True
+    # The stale (g0) execution must have ended before running the adapter.
+    assert adapter.calls == 0
+    row = harness.materialize_row()
+    assert row["result_generation"] == 1
+    assert row["status"] == "pending"
+    assert len(harness.snapshot_rows()) == 0
+    assert harness.artifact_count() == 0
+    failed = {
+        r["kind"]
+        for r in harness.conn.execute(
+            "SELECT kind FROM task_events WHERE kind='stage.failed'"
+        ).fetchall()
+    }
+    assert "stage.failed" not in failed
+
+
+def test_recovery_after_real_retry_runs_current_generation_once(tmp_path):
+    """A pre-retry recovery envelope is rejected; the fresh execution runs
+    the adapter exactly once against the current generation and commits."""
+    harness = Harness(tmp_path)
+    adapter = _CountingAdapter(harness.build_result_pair())
+    harness.worker._adapters["materialize"] = adapter
+
+    # Crash-style: claim at g0 and persist the recovery envelope, then
+    # abandon the lease before committing.
+    record = harness.repo.claim_stage("w1", T0, 60)
+    assert record is not None and record.stage_name == "materialize"
+    context = harness.worker._build_context(record)
+    from app.task_engine.stages import StageResult
+
+    harness.worker._save_result(
+        context.work_dir,
+        StageResult(
+            output_key="materialize", artifacts=adapter._inner._artifacts, metrics={}
+        ),
+        record,
+    )
+    # Real retry: lease cleared, generation bumped to 1.
+    _trigger_real_retry(harness)
+    # The clip re-run completes so the claim gate releases the stage.
+    harness.set_clip_status("clip-B", "succeeded")
+
+    worker2 = TaskWorker(
+        harness.repo, worker_id="w2", adapters={"materialize": adapter},
+        lease_seconds=60,
+    )
+    assert worker2.run_once(
+        now=datetime(2026, 11, 14, 13, 0, 0, tzinfo=timezone.utc)
+    ) is True
+    # Exactly one adapter execution, against the CURRENT generation.
+    assert adapter.calls == 1
+    row = harness.materialize_row()
+    assert row["status"] == "succeeded"
+    assert row["result_generation"] == 1
+    generations = [r["generation"] for r in harness.snapshot_rows()]
+    assert generations == [1]
+
+
+def test_blocked_materialize_does_not_hide_later_claimable_stage(tmp_path):
+    """Many dependency-blocked materialize stages must not stop the worker
+    from claiming a later executable stage."""
+    now = datetime.now(timezone.utc).isoformat()
+    harness = Harness(tmp_path)
+    conn = harness.conn
+    # 26 blocked materialize stages, each with a gif_clip sibling waiting
+    # on a far-future retry (not claimable), all created BEFORE the
+    # claimable clip at the end.
+    future_retry_at = "2030-01-01T00:00:00.000000+00:00"
+    for i in range(26):
+        video_id = f"v-block-{i}"
+        conn.execute(
+            "INSERT INTO task_videos (video_id, job_id, path, fingerprint, "
+            "status, created_at, updated_at) VALUES (?, 'job-1', ?, 'fp', "
+            "'running', ?, ?)",
+            (video_id, f"C:/x/{i}.mp4", now, now),
+        )
+        conn.execute(
+            "INSERT INTO task_stages (stage_id, video_id, stage_name, clip_id, "
+            "input_key, status, attempt_count, retry_at, created_at, updated_at) "
+            "VALUES (?, ?, 'gif_clip', ?, 'k', 'retry_wait', 1, ?, ?, ?)",
+            (f"gc-b{i}", video_id, f"c{i}", future_retry_at, now, now),
+        )
+        conn.execute(
+            "INSERT INTO task_stages (stage_id, video_id, stage_name, clip_id, "
+            "input_key, status, attempt_count, created_at, updated_at) "
+            "VALUES (?, ?, 'materialize', NULL, 'from:gif_clip', 'pending', "
+            "0, ?, ?)",
+            (f"mat-b{i}", video_id, now, now),
+        )
+    # One claimable gif_clip created LAST.
+    conn.execute(
+        "INSERT INTO task_videos (video_id, job_id, path, fingerprint, "
+        "status, created_at, updated_at) VALUES ('v-ok', 'job-1', 'C:/x/ok.mp4', "
+        "'fp', 'running', ?, ?)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO task_stages (stage_id, video_id, stage_name, clip_id, "
+        "input_key, status, attempt_count, created_at, updated_at) "
+        "VALUES ('gc-ok', 'v-ok', 'gif_clip', 'okc', 'k', 'pending', 0, ?, ?)",
+        (now, now),
+    )
+    conn.commit()
+
+    record = harness.repo.claim_stage("w1", T0, 60)
+    assert record is not None, "claimable stage hidden behind blocked materialize"
+    assert record.stage_name == "gif_clip"
+    assert record.stage_id == "gc-ok"

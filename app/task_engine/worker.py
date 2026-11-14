@@ -20,7 +20,10 @@ from app.task_engine.models import (
     StageName,
     StageRecord,
 )
-from app.task_engine.repository import TaskRepository
+from app.task_engine.repository import (
+    LeaseOwnershipError,
+    TaskRepository,
+)
 from app.task_engine.stages import StageAdapter, StageContext, StageResult
 
 GPU_STAGES: tuple[StageName, ...] = ("vlm", "refine", "rank_dedup")
@@ -555,10 +558,11 @@ class TaskWorker:
                 stage, data["output_key"], tuple(artifacts),
                 outcome, attention_message, context,
             )
-        except StaleResultError:
-            # A recovered result from an outdated generation must end this
-            # old execution instead of being swallowed as "no cache" and
-            # re-run against a stale context.
+        except (StaleResultError, LeaseOwnershipError):
+            # A stale-generation result or a lost lease must END this old
+            # execution.  Swallowing it as "no usable cache" would re-run
+            # the adapter against the outdated context and potentially
+            # re-publish files for an invalidated generation.
             raise
         except Exception:
             return False
@@ -621,6 +625,38 @@ class TaskWorker:
         if result.metrics:
             fc = result.metrics.get("failed_count", 0)
         return f"{stage.stage_name} completed with {fc} publish failure(s)"
+
+    def _assert_claim_current(self, stage: StageRecord) -> None:
+        """Re-verify the claim immediately before running the adapter.
+
+        Raises ``StaleResultError`` when the stage generation moved (a
+        retry invalidated the materialize) and ``LeaseOwnershipError``
+        when the lease is gone — both terminate this old execution via
+        ``_run_stage``'s stale-execution handler.
+        """
+        row = self._repo.conn.execute(
+            "SELECT status, lease_owner, result_generation FROM task_stages "
+            "WHERE stage_id=?",
+            (stage.stage_id,),
+        ).fetchone()
+        if row is None:
+            raise LeaseOwnershipError(
+                f"stage {stage.stage_id!r} vanished before execution"
+            )
+        current_generation = row["result_generation"] or 0
+        if current_generation != (stage.result_generation or 0):
+            raise StaleResultError(
+                stage.stage_id,
+                stage.result_generation or 0,
+                current_generation,
+            )
+        if row["status"] not in ("leased", "running") or (
+            row["lease_owner"] != self._worker_id
+        ):
+            raise LeaseOwnershipError(
+                f"worker {self._worker_id!r} no longer holds the lease for "
+                f"stage {stage.stage_id!r}"
+            )
 
     def _commit_stage_result(
         self,
@@ -828,6 +864,13 @@ class TaskWorker:
                 result = None  # No fresh run, but still need post-stage logic.
 
             if not recovered:
+                # A retry/cancel may have invalidated the stage between the
+                # claim and this point (clearing the lease and/or bumping
+                # the generation).  The stale execution must end here —
+                # running the adapter against the outdated context could
+                # re-publish files for an invalidated generation.
+                self._assert_claim_current(stage)
+
                 # Start a background heartbeat thread that uses its own SQLite
                 # connection to the SAME database file as the worker.
                 # The connection is created *inside* the thread to satisfy
@@ -914,10 +957,12 @@ class TaskWorker:
                     stage, result.output_key, result.artifacts,
                     outcome, attn_msg, context,
                 )
-        except StaleResultError:
-            # An outdated result (generation moved under us) ends this old
-            # execution: the current generation's state is left untouched
-            # and will be picked up by a fresh claim.
+        except (StaleResultError, LeaseOwnershipError):
+            # An outdated result (generation moved or the lease was
+            # cleared by a retry/cancel under us) ends this old execution:
+            # the current generation's state is left untouched, the
+            # adapter is NOT re-run against the stale context, and nothing
+            # is failed.  A fresh claim will pick up the current state.
             heartbeat_stop.set()
             return True
         except Exception as exc:

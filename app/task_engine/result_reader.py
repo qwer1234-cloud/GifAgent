@@ -35,6 +35,7 @@ from app.task_engine.repository import TaskRepository
 from app.task_engine.result_snapshots import (
     MAX_SNAPSHOT_JSON_BYTES,
     validate_materialize_result_document,
+    validate_materialize_result_pair,
 )
 
 # Per-job cumulative snapshot read limit (metadata bytes, not media).
@@ -242,7 +243,8 @@ def _read_video_snapshot(
 
     generation = int(stage_row["result_generation"] or 0)
     row = conn.execute(
-        "SELECT result_bytes, result_sha256, result_size, format_version "
+        "SELECT result_bytes, result_sha256, result_size, manifest_bytes, "
+        "manifest_sha256, manifest_size, format_version "
         "FROM task_result_snapshots WHERE stage_id=? AND generation=?",
         (stage_row["stage_id"], generation),
     ).fetchone()
@@ -262,16 +264,9 @@ def _read_video_snapshot(
         )
 
     result_size = int(row["result_size"] or 0)
-    if result_size > MAX_SNAPSHOT_JSON_BYTES:
-        issues.append(
-            {
-                "code": ERROR_RESULT_TOO_LARGE,
-                "video_id": video_id,
-                "message": "stored result snapshot exceeds the 16 MiB limit",
-            }
-        )
-        return None
-    if running_total[0] + result_size > MAX_JOB_SNAPSHOT_BYTES:
+    manifest_size = int(row["manifest_size"] or 0)
+    combined = result_size + manifest_size
+    if combined > MAX_JOB_SNAPSHOT_BYTES:
         issues.append(
             {
                 "code": ERROR_RESULT_TOO_LARGE,
@@ -280,8 +275,22 @@ def _read_video_snapshot(
             }
         )
         return None
+    for label, size in (
+        ("result snapshot", result_size),
+        ("manifest snapshot", manifest_size),
+    ):
+        if size > MAX_SNAPSHOT_JSON_BYTES:
+            issues.append(
+                {
+                    "code": ERROR_RESULT_TOO_LARGE,
+                    "video_id": video_id,
+                    "message": f"stored {label} exceeds the 16 MiB limit",
+                }
+            )
+            return None
 
     blob = bytes(row["result_bytes"])
+    manifest_blob = bytes(row["manifest_bytes"] or b"")
     if len(blob) != result_size:
         issues.append(
             {
@@ -291,8 +300,7 @@ def _read_video_snapshot(
             }
         )
         return None
-    digest = hashlib.sha256(blob).hexdigest()
-    if digest != row["result_sha256"]:
+    if hashlib.sha256(blob).hexdigest() != row["result_sha256"]:
         issues.append(
             {
                 "code": ERROR_RESULT_INTEGRITY_ERROR,
@@ -301,8 +309,27 @@ def _read_video_snapshot(
             }
         )
         return None
+    if not manifest_blob or len(manifest_blob) != manifest_size:
+        issues.append(
+            {
+                "code": ERROR_RESULT_INTEGRITY_ERROR,
+                "video_id": video_id,
+                "message": "stored manifest snapshot size does not match its record",
+            }
+        )
+        return None
+    if hashlib.sha256(manifest_blob).hexdigest() != row["manifest_sha256"]:
+        issues.append(
+            {
+                "code": ERROR_RESULT_INTEGRITY_ERROR,
+                "video_id": video_id,
+                "message": "stored manifest bytes fail their hash check",
+            }
+        )
+        return None
     try:
         doc = json.loads(blob.decode("utf-8"))
+        manifest_doc = json.loads(manifest_blob.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         issues.append(
             {
@@ -313,7 +340,10 @@ def _read_video_snapshot(
         )
         return None
     try:
-        format_version = validate_materialize_result_document(doc)
+        # Both documents must validate, including cross-file count
+        # consistency; a corrupt manifest is an integrity error, never a
+        # silently "verified" result.
+        validate_materialize_result_pair(doc, manifest_doc)
     except ExecutionError as exc:
         issues.append(
             {
@@ -323,7 +353,7 @@ def _read_video_snapshot(
             }
         )
         return None
-    running_total[0] += result_size
+    running_total[0] += combined
     entries = list(doc.get("succeeded") or [])
     integrity = "verified"
     return _VideoSnapshot(
@@ -333,7 +363,7 @@ def _read_video_snapshot(
         status=status,
         entries=entries,
         integrity=integrity,
-        bytes_read=result_size,
+        bytes_read=combined,
     )
 
 

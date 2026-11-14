@@ -300,6 +300,82 @@ def test_revoked_scope_blocks_replay(tmp_path):
     assert blocked["error"]["code"] == "JOB_NOT_FOUND"
 
 
+def test_connection_factory_failures_map_to_envelopes(tmp_path):
+    """Every boundary failure returns the unified envelope, never a raw
+    exception from the tool."""
+    tools, snapshot, _ = _make_tools(tmp_path)
+    access = AccessContext(namespace="ns-a", allowed_scope_ids=frozenset({"scope-1"}))
+
+    def _provider(tool_input):
+        return ToolContext(
+            access=access,
+            submission=SubmissionContext(access=access, request_key="rk-x"),
+        )
+
+    def _locked_factory():
+        raise sqlite3.OperationalError("database is locked")
+
+    locked_tools = build_task_tools(_locked_factory, _provider)
+    result = _tool_map(locked_tools)["start_collection"].invoke(
+        {"scope_id": snapshot.scope_id}
+    )
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "DATABASE_BUSY"
+    assert result["error"]["retryable"] is True
+    assert result["operation_id"] is None
+
+    def _broken_factory():
+        raise RuntimeError("connection exploded")
+
+    broken_tools = build_task_tools(_broken_factory, _provider)
+    result = _tool_map(broken_tools)["get_job_status"].invoke({"job_id": "j1"})
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "INTERNAL_ERROR"
+
+
+def test_missing_submission_context_rejected(tmp_path):
+    tools, snapshot, _ = _make_tools(tmp_path)
+    access = AccessContext(namespace="ns-a", allowed_scope_ids=frozenset({"scope-1"}))
+
+    def _provider(tool_input):
+        # A read-only host context without a submission binding.
+        return ToolContext(access=access, submission=None)
+
+    tools = build_task_tools(
+        lambda: connect_task_db(tmp_path / "ns-a-scope-1.sqlite"), _provider
+    )
+    result = _tool_map(tools)["start_collection"].invoke(
+        {"scope_id": snapshot.scope_id}
+    )
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "INVALID_ARGUMENT"
+    assert "submission context" in result["error"]["message"]
+
+    # No job was created.
+    repo = TaskRepository(connect_task_db(tmp_path / "ns-a-scope-1.sqlite"))
+    assert repo.conn.execute("SELECT COUNT(*) FROM task_jobs").fetchone()[0] == 0
+    repo.conn.close()
+
+
+def test_config_preparation_failure_maps_to_config_unavailable(
+    tmp_path, monkeypatch
+):
+    tools, snapshot, _ = _make_tools(tmp_path)
+    import app.task_engine.execution_config as exec_config
+
+    def _broken_freeze(config, **kwargs):
+        raise RuntimeError("endpoint resolution failed")
+
+    monkeypatch.setattr(exec_config, "freeze_quality_runtime_config", _broken_freeze)
+    result = _tool_map(tools)["start_collection"].invoke(
+        {"scope_id": snapshot.scope_id}
+    )
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "CONFIG_UNAVAILABLE"
+    assert result["operation_id"] is None
+    assert json.loads(json.dumps(result)) == result
+
+
 def test_envelopes_are_json_serializable(tmp_path):
     tools, snapshot, _ = _make_tools(tmp_path)
     start = _tool_map(tools)["start_collection"]

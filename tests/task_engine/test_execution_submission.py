@@ -50,6 +50,7 @@ def _register_scope(
     sub_dir: str = "",
     src_root: Path | None = None,
     max_output: int = 7,
+    max_output_per_video: int | None = None,
 ) -> ScopeSnapshot:
     if src_root is not None:
         src = src_root
@@ -76,7 +77,9 @@ def _register_scope(
         video_paths=tuple(videos),
         extensions=(".mp4",),
         base_config=base_config,
-        max_output_per_video=max_output,
+        max_output_per_video=(
+            max_output_per_video if max_output_per_video is not None else max_output
+        ),
     )
     return register_scope(repo, snapshot)
 
@@ -777,3 +780,98 @@ def test_legacy_api_creates_no_request_record(tmp_path: Path) -> None:
         repo.conn.execute("SELECT COUNT(*) FROM task_submission_requests").fetchone()[0]
         == 0
     )
+
+
+# ---------------------------------------------------------------------------
+# P2-6: omitted max_output_per_video takes the frozen base-config value
+# ---------------------------------------------------------------------------
+
+
+def test_omitted_max_output_uses_frozen_base_value(tmp_path: Path) -> None:
+    # Frozen base max_output=7 while the host-registered limit is 100.
+    # Two independent databases so the two submissions cannot overlap.
+    repo = _new_repo(tmp_path)
+    snapshot = _register_scope(
+        repo, tmp_path, max_output=7, max_output_per_video=100
+    )
+    service = TaskExecutionService(repo)
+    result = service.start_collection(
+        StartCollectionRequest(scope_id=snapshot.scope_id), _context(snapshot, "rk-1")
+    )
+    config = json.loads(
+        repo.conn.execute(
+            "SELECT config_json FROM task_jobs WHERE job_id=?", (result.job_id,)
+        ).fetchone()["config_json"]
+    )
+    # The default is the frozen config value, NOT the host limit.
+    assert config["adaptive"]["max_output"] == 7
+
+    repo2 = _new_repo(tmp_path, "explicit.sqlite")
+    snapshot2 = _register_scope(
+        repo2, tmp_path, max_output=7, max_output_per_video=100,
+        scope_id="scope-explicit",
+    )
+    service2 = TaskExecutionService(repo2)
+    explicit = service2.start_collection(
+        StartCollectionRequest(
+            scope_id=snapshot2.scope_id, max_output_per_video=100
+        ),
+        _context(snapshot2, "rk-2"),
+    )
+    config2 = json.loads(
+        repo2.conn.execute(
+            "SELECT config_json FROM task_jobs WHERE job_id=?", (explicit.job_id,)
+        ).fetchone()["config_json"]
+    )
+    # An explicit request may go up to the registered limit.
+    assert config2["adaptive"]["max_output"] == 100
+
+
+# ---------------------------------------------------------------------------
+# P2-7: conflict details respect the FULL current authorization
+# ---------------------------------------------------------------------------
+
+
+def test_conflict_response_respects_current_scope_authorization(
+    tmp_path: Path,
+) -> None:
+    repo = _new_repo(tmp_path)
+    snapshot = _register_scope(repo, tmp_path, scope_id="scope-1")
+    service = TaskExecutionService(repo)
+    first = service.start_collection(
+        StartCollectionRequest(scope_id="scope-1"), _context(snapshot, "rk-1")
+    )
+    assert first.reused is False
+
+    # An overlapping authorized scope conflicts; with scope-1 revoked the
+    # conflicting job id must NOT be leaked, but with it allowed it may be.
+    overlapping = _register_scope(
+        repo,
+        tmp_path,
+        scope_id="scope-2",
+        src_root=Path(snapshot.directory),
+        video_names=("a.mp4",),
+    )
+    with pytest.raises(ExecutionError) as exc:
+        service.start_collection(
+            StartCollectionRequest(scope_id="scope-2"),
+            _context(
+                overlapping,
+                "rk-2",
+                allowed=("scope-2",),  # scope-1 revoked
+            ),
+        )
+    assert exc.value.code == ERROR_ACTIVE_JOB_CONFLICT
+    assert "existing_job_id" not in exc.value.details
+
+    with pytest.raises(ExecutionError) as exc:
+        service.start_collection(
+            StartCollectionRequest(scope_id="scope-2"),
+            _context(
+                overlapping,
+                "rk-3",
+                allowed=("scope-1", "scope-2"),  # scope-1 authorized again
+            ),
+        )
+    assert exc.value.code == ERROR_ACTIVE_JOB_CONFLICT
+    assert exc.value.details.get("existing_job_id") == first.job_id

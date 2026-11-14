@@ -21,6 +21,7 @@ from app.agent.tool_models import (
     ok_envelope,
 )
 from app.task_engine.execution_models import (
+    ERROR_CONFIG_UNAVAILABLE,
     ERROR_DATABASE_BUSY,
     ERROR_INTERNAL_ERROR,
     ERROR_INVALID_ARGUMENT,
@@ -193,7 +194,16 @@ def _invoke_start_collection(connection_factory, context_provider, tool_input):
     )
 
     def _action(service, context):
-        result = service.start_collection(request, context.submission)
+        try:
+            result = service.start_collection(request, context.submission)
+        except (RuntimeError, ValueError) as exc:
+            # Configuration preparation failures (endpoint resolution,
+            # config freezing) surface as CONFIG_UNAVAILABLE instead of a
+            # raw exception escaping the tool boundary.
+            raise ExecutionError(
+                ERROR_CONFIG_UNAVAILABLE,
+                f"configuration unavailable: {exc}",
+            ) from exc
         data = {
             "job_id": result.job_id,
             "job_status": result.job_status,
@@ -271,31 +281,73 @@ def _validate_input(schema, tool_input):
 
 
 def _run_with_context(connection_factory, context_provider, tool_input, action):
+    """Run one tool call inside the complete error boundary.
+
+    Every failure mode — context resolution, connection creation,
+    repository/service execution and close — is converted into the
+    unified JSON-serializable envelope; no raw exception escapes the
+    tool.
+    """
     try:
         context = context_provider(tool_input)
     except MissingToolContextError as exc:
         return error_envelope(ERROR_INVALID_ARGUMENT, str(exc))
-    conn = connection_factory()
+    if not isinstance(context, ToolContext):
+        return error_envelope(
+            ERROR_INVALID_ARGUMENT,
+            "tool context provider did not return a ToolContext",
+        )
+    if context.submission is None:
+        return error_envelope(
+            ERROR_INVALID_ARGUMENT,
+            "submission context is required for this call",
+        )
+    try:
+        conn = connection_factory()
+    except sqlite3.Error as exc:
+        return _database_error_envelope(exc)
+    except ExecutionError as exc:
+        return _execution_error_envelope(exc)
+    except Exception:
+        return error_envelope(
+            ERROR_INTERNAL_ERROR,
+            "internal error while opening the task database",
+        )
     try:
         repo = TaskRepository(conn)
         service = TaskExecutionService(repo)
         try:
             return action(service, context)
         except ExecutionError as exc:
-            return error_envelope(
-                exc.code, exc.message, retryable=exc.retryable, details=exc.details
-            )
+            return _execution_error_envelope(exc)
         except sqlite3.Error as exc:
-            message = str(exc).lower()
-            if "busy" in message or "locked" in message:
-                return error_envelope(
-                    ERROR_DATABASE_BUSY,
-                    "task database is busy; retry shortly",
-                    retryable=True,
-                )
-            return error_envelope(ERROR_INTERNAL_ERROR, "internal database error")
+            return _database_error_envelope(exc)
+        except Exception:
+            return error_envelope(
+                ERROR_INTERNAL_ERROR, "internal task engine error"
+            )
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _execution_error_envelope(exc: ExecutionError) -> dict:
+    return error_envelope(
+        exc.code, exc.message, retryable=exc.retryable, details=exc.details
+    )
+
+
+def _database_error_envelope(exc: sqlite3.Error) -> dict:
+    message = str(exc).lower()
+    if "busy" in message or "locked" in message:
+        return error_envelope(
+            ERROR_DATABASE_BUSY,
+            "task database is busy; retry shortly",
+            retryable=True,
+        )
+    return error_envelope(ERROR_INTERNAL_ERROR, "internal database error")
 
 
 def _status_data(view) -> dict:

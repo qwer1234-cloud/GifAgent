@@ -113,3 +113,38 @@
 - `compileall -q app scripts tests` → 通过。
 - `mypy app/services` → `Success: no issues found in 64 source files`（实施引入的 8 个类型错误已全部修复）。
 - `git diff --check` → 干净（仅有 CRLF 换行提示）。
+
+## 8. Review 修复轮（2026-11-14，第二阶段）
+
+外部 review 提出 7 项问题（1×P1 + 6×P2），全部修复并附专项回归测试：
+
+1. **[P1] 真实 retry 后旧 materialize 仍可能再次执行** — 三处修复：
+   - `repository.complete_stage_with_artifacts` 调整检查顺序：先取行做 generation 校验，再做租约校验——真实 retry（清租约+递增 generation）现在抛 `StaleResultError` 而非被误读为"无缓存"的 `LeaseOwnershipError`；
+   - `worker._run_stage` 在运行 adapter 前新增 `_assert_claim_current`（重验 generation 与租约），运行中途到达的 retry 使旧执行在 adapter 之前终止；
+   - `worker._try_recover` 不再吞掉 `StaleResultError`/`LeaseOwnershipError`（两者都终止旧执行，不重跑旧 context）。
+   回归：`test_real_retry_terminates_inflight_execution`（真实 retry 注入后 adapter 调用次数为 0、无产物/快照/stage.failed）、`test_recovery_after_real_retry_runs_current_generation_once`（恢复路径恰好一次当前代执行并提交 g1）。
+2. **[P2] 查询未验证 manifest 却返回 verified** — reader 现在加载两份 blob，分别校验大小/哈希/JSON，并用 `validate_materialize_result_pair` 做交叉校验；manifest 损坏或计数漂移报 `RESULT_INTEGRITY_ERROR`、total=0、绝不返回 verified。回归：`test_corrupt_manifest_snapshot_is_integrity_error`、`test_manifest_count_drift_reported_as_integrity_error`。
+3. **[P2] 提交快照未做两份 JSON 计数一致性** — `_validate_manifest_structure` 增加非负约束并返回计数字典；新增 `validate_materialize_result_pair` 交叉核对 gif_count/failed_count/cancelled_count 与 result 对应列表。回归：`test_manifest_count_mismatch_with_result_rejected`、`test_negative_manifest_counts_rejected`、`test_manifest_failed_count_must_match_result_failed_list`、`test_consistent_pair_still_commits`。
+4. **[P2] 前 25 个未就绪阶段挡住后续可执行任务** — materialize 就绪条件下沉到 `claim_stage` 的 SQL（gif_clip 全终态 或 已验证零片段证据），先筛选后 `LIMIT 1`；删除 Python 过滤辅助。回归：`test_blocked_materialize_does_not_hide_later_claimable_stage`（26 个未来 retry_wait clip 阻塞的 materialize 不挡最后的可执行 clip）。
+5. **[P2] 工具异常转换未覆盖完整调用边界** — `_run_with_context` 重写：连接工厂/仓库构造/服务执行/close 全部包入边界；提交上下文缺失返回 `INVALID_ARGUMENT`；`start_collection` 的配置准备失败（RuntimeError/ValueError）映射 `CONFIG_UNAVAILABLE`；数据库错误映射 `DATABASE_BUSY`/`INTERNAL_ERROR`；兜底 `Exception` → `INTERNAL_ERROR`。回归：`test_connection_factory_failures_map_to_envelopes`、`test_missing_submission_context_rejected`、`test_config_preparation_failure_maps_to_config_unavailable`。
+6. **[P2] 省略输出数量时误用宿主上限** — `_expand_params` 默认值改取冻结 `base_config.adaptive.max_output`，登记上限仅用于显式请求校验。回归：`test_omitted_max_output_uses_frozen_base_value`（省略→7，显式→100）。
+7. **[P2] 冲突响应泄露已撤销授权范围的 job_id** — `_conflict_error` 现要求冲突 job 的 scope 仍在调用方当前 `allowed_scope_ids`。回归：`test_conflict_response_respects_current_scope_authorization`（撤销→details 无 ID，恢复授权→含 ID）。
+
+Review 顺带指出的测试缺陷（`test_optional_dependency.py` 顺序依赖）也已修复：install-hint 测试改为隔离子进程（meta_path 屏蔽 langchain），消除 `langchain_core.tools` 缓存导致的假通过/假失败。
+
+修复轮验证（实际命令与结果）：
+
+| 命令 | 结果 |
+|---|---|
+| `pytest tests/task_engine/test_execution_submission.py tests/agent tests/task_engine/test_materialize_retry_generation.py tests/task_engine/test_result_snapshots.py tests/task_engine/test_execution_queries.py -q` | 83 passed |
+| `pytest tests/task_engine -q` | 528 passed |
+| `pytest tests/agent -q`（真实 FFmpeg 媒体验收重跑） | 16 passed（30.8s） |
+| `pytest tests/ -q`（全套重跑） | 见 §8.1 |
+| `mypy app/services` | Success: no issues found in 64 source files |
+
+### 8.1 修复轮运行结果
+
+- `pytest tests/task_engine -q` → **528 passed**（全部通过，无新增故障）。
+- `pytest tests/agent -q` → **16 passed**（含两条真实媒体链路；`scripts/demo_task_tools.py --synthetic` 亦复验通过）。
+- 全套 `pytest tests/ -q` → **`2 failed, 2792 passed, 2 skipped`**（失败项仍为 Agent.md 既有基线故障：`test_preview_does_not_publish`、FTS rebuild 契约；无新增故障）。
+- `compileall -q app scripts tests` 与 `git diff --check` → 通过。

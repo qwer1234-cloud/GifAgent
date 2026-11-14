@@ -104,8 +104,7 @@ def prepare_result_snapshot(
     result_doc = _parse_json(result_bytes)
     manifest_doc = _parse_json(manifest_bytes)
 
-    format_version = _validate_result_structure(result_doc, context)
-    _validate_manifest_structure(manifest_doc)
+    format_version = validate_materialize_result_pair(result_doc, manifest_doc, context=context)
 
     return ResultSnapshotPayload(
         job_id=context.job_id,
@@ -145,6 +144,58 @@ def validate_materialize_result_document(doc: dict[str, Any]) -> int:
     available.
     """
     return _validate_result_structure(doc, None)
+
+
+def validate_materialize_result_pair(
+    result_doc: dict[str, Any],
+    manifest_doc: dict[str, Any],
+    *,
+    context: StageContext | None = None,
+) -> int:
+    """Validate result and manifest together, including cross-checks.
+
+    Both documents must individually validate, and their summary counts
+    must agree: ``gif_count`` matches the succeeded length on both sides,
+    and the manifest's ``failed_count``/``cancelled_count`` match the
+    result's ``failed``/``cancelled`` lists.  Returns the format
+    version.
+    """
+    format_version = _validate_result_structure(result_doc, context)
+    manifest_counts = _validate_manifest_structure(manifest_doc)
+
+    if manifest_counts["gif_count"] != len(result_doc.get("succeeded") or []):
+        raise ExecutionError(
+            ERROR_RESULT_INTEGRITY_ERROR,
+            "materialize manifest gif_count does not match the result "
+            "succeeded length",
+        )
+    _cross_check_count(
+        manifest_counts.get("failed_count"),
+        result_doc.get("failed"),
+        "failed",
+    )
+    _cross_check_count(
+        manifest_counts.get("cancelled_count"),
+        result_doc.get("cancelled"),
+        "cancelled",
+    )
+    return format_version
+
+
+def _cross_check_count(
+    manifest_count: Any, result_list: Any, label: str
+) -> None:
+    """Manifest count must equal the corresponding result list length."""
+    if not isinstance(manifest_count, int) or isinstance(manifest_count, bool):
+        return  # individual validation already enforced type/non-negativity
+    if not isinstance(result_list, list):
+        return  # absent legacy field; nothing to compare
+    if manifest_count != len(result_list):
+        raise ExecutionError(
+            ERROR_RESULT_INTEGRITY_ERROR,
+            f"materialize manifest {label}_count ({manifest_count}) does not "
+            f"match the result {label} list length ({len(result_list)})",
+        )
 
 
 def _validate_ref_ownership(
@@ -361,13 +412,24 @@ def _validate_result_structure(
     return format_version
 
 
-def _validate_manifest_structure(doc: dict[str, Any]) -> None:
+def _validate_manifest_structure(doc: dict[str, Any]) -> dict[str, int]:
+    """Validate manifest counts (integers, non-negative) and stage field.
+
+    Returns the validated counts for cross-checking against the result
+    document.
+    """
     gif_count = doc.get("gif_count")
     if isinstance(gif_count, bool) or not isinstance(gif_count, int):
         raise ExecutionError(
             ERROR_RESULT_INTEGRITY_ERROR,
             "materialize manifest gif_count must be an integer",
         )
+    if gif_count < 0:
+        raise ExecutionError(
+            ERROR_RESULT_INTEGRITY_ERROR,
+            "materialize manifest gif_count must be non-negative",
+        )
+    counts = {"gif_count": gif_count}
     for field in ("failed_count", "cancelled_count"):
         value = doc.get(field)
         if isinstance(value, bool) or not isinstance(value, int):
@@ -375,9 +437,16 @@ def _validate_manifest_structure(doc: dict[str, Any]) -> None:
                 ERROR_RESULT_INTEGRITY_ERROR,
                 f"materialize manifest {field} must be an integer",
             )
+        if value < 0:
+            raise ExecutionError(
+                ERROR_RESULT_INTEGRITY_ERROR,
+                f"materialize manifest {field} must be non-negative",
+            )
+        counts[field] = value
     stage_field = doc.get("stage")
     if stage_field is not None and stage_field != "materialize":
         raise ExecutionError(
             ERROR_RESULT_INTEGRITY_ERROR,
             "materialize manifest stage must be 'materialize' when present",
         )
+    return counts

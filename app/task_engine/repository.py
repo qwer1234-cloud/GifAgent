@@ -534,7 +534,33 @@ class TaskRepository:
             filters = [
                 """(status = 'pending'
                       OR (status = 'retry_wait' AND retry_at <= ?)
-                      OR (status IN ('leased','running') AND lease_expires_at <= ?))"""
+                      OR (status IN ('leased','running') AND lease_expires_at <= ?))""",
+                # Materialize claim readiness is decided in SQL so a
+                # blocked materialize never hides later claimable stages:
+                # either every gif_clip stage of the video is terminal, or
+                # the stage carries verified rank_dedup zero-clip evidence
+                # (input_key references an existing manifest artifact).
+                # ``no gif_clip rows`` alone never proves a zero result.
+                """(stage_name != 'materialize' OR (
+                      (EXISTS (SELECT 1 FROM task_stages g
+                               WHERE g.video_id = task_stages.video_id
+                                 AND g.stage_name = 'gif_clip')
+                       AND NOT EXISTS (SELECT 1 FROM task_stages g
+                                       WHERE g.video_id = task_stages.video_id
+                                         AND g.stage_name = 'gif_clip'
+                                         AND g.status IN
+                                             ('pending','leased','running',
+                                              'retry_wait')))
+                      OR (
+                        NOT EXISTS (SELECT 1 FROM task_stages g
+                                    WHERE g.video_id = task_stages.video_id
+                                      AND g.stage_name = 'gif_clip')
+                        AND input_key LIKE 'from:rank_dedup:%'
+                        AND EXISTS (SELECT 1 FROM task_artifacts a
+                                    WHERE a.artifact_id =
+                                          substr(input_key, 17))
+                      )
+                    ))""",
             ]
             params: list[object] = [now_iso, now_iso]
             if stage_names is not None:
@@ -546,25 +572,13 @@ class TaskRepository:
                 filters.append(f"stage_name IN ({placeholders})")
                 params.extend(names)
             where = " AND ".join(filters)
-            rows = conn.execute(
+            row = conn.execute(
                 f"""SELECT * FROM task_stages
                    WHERE {where}
                    ORDER BY created_at ASC, stage_id ASC
-                   LIMIT 25""",
+                   LIMIT 1""",
                 params,
-            ).fetchall()
-            row = None
-            for candidate in rows:
-                if candidate["stage_name"] == "materialize" and not (
-                    self._materialize_dependencies_ready(candidate)
-                ):
-                    # Not yet claimable: upstream gif_clip stages still
-                    # active, or zero-clip evidence missing.  Skip to the
-                    # next candidate; it becomes claimable once the
-                    # dependency check passes inside this transaction.
-                    continue
-                row = candidate
-                break
+            ).fetchone()
             if row is None:
                 conn.rollback()
                 return None
@@ -600,41 +614,6 @@ class TaskRepository:
             attempt_count=attempt_count,
             result_generation=row["result_generation"] or 0,
         )
-
-    def _materialize_dependencies_ready(self, stage_row: sqlite3.Row) -> bool:
-        """Check materialize claim readiness inside the claim transaction.
-
-        Claimable when every ``gif_clip`` stage of the video is terminal,
-        or when verified rank_dedup zero-clip evidence exists (the
-        materialize stage was created from a validated zero-clip manifest
-        artifact).  ``no gif_clip rows`` alone never proves a legitimate
-        zero result.
-        """
-        video_id = stage_row["video_id"]
-        clip_rows = self._conn.execute(
-            "SELECT status FROM task_stages WHERE video_id=? AND stage_name='gif_clip'",
-            (video_id,),
-        ).fetchall()
-        if clip_rows:
-            terminal = ("succeeded", "failed", "cancelled", "needs_attention")
-            return all(r["status"] in terminal for r in clip_rows)
-        # Zero-clip path: the stage's input_key must reference the
-        # validated rank_dedup manifest artifact recorded at creation.
-        input_key_row = self._conn.execute(
-            "SELECT input_key FROM task_stages WHERE stage_id=?",
-            (stage_row["stage_id"],),
-        ).fetchone()
-        if input_key_row is None:
-            return False
-        input_key = input_key_row["input_key"] or ""
-        if not input_key.startswith("from:rank_dedup:"):
-            return False
-        artifact_id = input_key[len("from:rank_dedup:"):]
-        artifact_row = self._conn.execute(
-            "SELECT 1 FROM task_artifacts WHERE artifact_id=?",
-            (artifact_id,),
-        ).fetchone()
-        return artifact_row is not None
 
     def complete_stage(self, stage_id: str, worker_id: str, output_key: str) -> None:
         now_iso = _iso(_utcnow())
@@ -687,10 +666,13 @@ class TaskRepository:
 
         Inside a single ``BEGIN IMMEDIATE`` transaction:
 
-        1. Verify stage exists, status allows completion, lease_owner matches.
-        2. For materialize, verify ``expected_generation`` matches the
-           current ``result_generation`` (raises ``StaleResultError`` on a
-           mismatch) and require a validated result snapshot.
+        1. Fetch the stage row and verify ``expected_generation`` FIRST
+           for materialize/generation-bound commits: a real retry
+           invalidation clears the lease AND bumps the generation, so a
+           stale execution must end with ``StaleResultError`` (never a
+           misleading ``LeaseOwnershipError`` that a recovery path could
+           mistake for "no cache").
+        2. Verify status and lease ownership.
         3. Validate artifact ownership (job/video/stage/clip consistency).
         4. Upsert every artifact with dedup collision detection.
         5. Persist the immutable result snapshot row (materialize only).
@@ -708,10 +690,15 @@ class TaskRepository:
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         try:
-            # 1. Re-verify stage ownership inside the transaction.
-            stage_row = self._lease_check(stage_id, worker_id)
-
-            # 2. Generation check + snapshot requirement (materialize).
+            # 1. Fetch the row and check the result generation BEFORE the
+            #    lease: retry invalidation clears the lease too, so the
+            #    generation mismatch is the meaningful signal for a stale
+            #    execution.
+            stage_row = self._conn.execute(
+                "SELECT * FROM task_stages WHERE stage_id=?", (stage_id,)
+            ).fetchone()
+            if stage_row is None:
+                raise StageNotFoundError(f"unknown stage {stage_id!r}")
             stage_name = stage_row["stage_name"]
             current_generation = stage_row["result_generation"] or 0
             if (
@@ -723,6 +710,15 @@ class TaskRepository:
                     raise StaleResultError(
                         stage_id, expected_generation, current_generation
                     )
+
+            # 2. Lease ownership: the stage must still be leased by us.
+            if stage_row["status"] not in ("leased", "running") or (
+                stage_row["lease_owner"] != worker_id
+            ):
+                raise LeaseOwnershipError(
+                    f"worker {worker_id!r} does not hold the lease for stage "
+                    f"{stage_id!r}"
+                )
             if stage_name == "materialize" and result_snapshot is None:
                 raise ValueError(
                     f"materialize stage {stage_id} requires a validated "

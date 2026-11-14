@@ -510,3 +510,69 @@ def test_needs_attention_commit_still_persists_snapshot(tmp_path):
         "SELECT outcome FROM task_result_snapshots WHERE stage_id='stage-m1'"
     ).fetchone()
     assert row["outcome"] == "needs_attention"
+
+
+# ---------------------------------------------------------------------------
+# P2-3 regression: cross-file count consistency at commit time
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_count_mismatch_with_result_rejected(tmp_path):
+    harness = _RepoHarness(tmp_path)
+    result_doc = harness.build_result_doc()  # 1 succeeded clip
+    manifest_doc = harness.build_manifest_doc(gif_count=1)
+    manifest_doc["gif_count"] = 999  # lies about the result
+    refs, _, _ = harness.write_pair(result_doc, manifest_doc)
+    with pytest.raises(ExecutionError) as exc:
+        _commit(harness, refs)
+    assert exc.value.code == ERROR_RESULT_INTEGRITY_ERROR
+    stage = harness.conn.execute(
+        "SELECT status FROM task_stages WHERE stage_id='stage-m1'"
+    ).fetchone()
+    assert stage["status"] == "leased"
+    assert (
+        harness.conn.execute(
+            "SELECT COUNT(*) FROM task_artifacts WHERE stage_id='stage-m1'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_negative_manifest_counts_rejected(tmp_path):
+    harness = _RepoHarness(tmp_path)
+    manifest_doc = harness.build_manifest_doc()
+    manifest_doc["failed_count"] = -5
+    refs, _, _ = harness.write_pair(
+        harness.build_result_doc(), manifest_doc
+    )
+    with pytest.raises(ExecutionError) as exc:
+        _commit(harness, refs)
+    assert exc.value.code == ERROR_RESULT_INTEGRITY_ERROR
+
+
+def test_manifest_failed_count_must_match_result_failed_list(tmp_path):
+    harness = _RepoHarness(tmp_path)
+    result_doc = harness.build_result_doc()
+    result_doc["failed"] = [{"clip_id": "clip-x", "reason": "stage_terminal"}]
+    manifest_doc = harness.build_manifest_doc()
+    manifest_doc["failed_count"] = 0  # disagrees with the result's failed list
+    refs, _, _ = harness.write_pair(result_doc, manifest_doc)
+    with pytest.raises(ExecutionError) as exc:
+        _commit(harness, refs)
+    assert exc.value.code == ERROR_RESULT_INTEGRITY_ERROR
+
+
+def test_consistent_pair_still_commits(tmp_path):
+    harness = _RepoHarness(tmp_path)
+    result_doc = harness.build_result_doc()
+    result_doc["failed"] = [{"clip_id": "clip-x", "reason": "stage_terminal"}]
+    manifest_doc = harness.build_manifest_doc()
+    manifest_doc["failed_count"] = 1
+    refs, _, _ = harness.write_pair(result_doc, manifest_doc)
+    _commit(harness, refs)
+    assert (
+        harness.conn.execute(
+            "SELECT COUNT(*) FROM task_result_snapshots"
+        ).fetchone()[0]
+        == 1
+    )

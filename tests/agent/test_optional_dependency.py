@@ -52,25 +52,26 @@ def test_import_app_agent_without_langchain() -> None:
 
 
 def test_build_task_tools_requires_langchain_with_install_hint() -> None:
-    """Blocking langchain_core yields the documented install hint."""
-    import sys as _sys
+    """An isolated subprocess with langchain blocked gets the hint.
 
-    from app.agent.task_tools import INSTALL_HINT, build_task_tools
-
-    def _factory():
-        raise AssertionError("connection factory must not be called")
-
-    saved = _sys.modules.pop("langchain_core", None)
-    _sys.modules["langchain_core"] = None  # import raises ImportError
-    try:
-        with pytest.raises(RuntimeError) as exc:
-            build_task_tools(_factory, lambda tool_input: None)
-        assert INSTALL_HINT in str(exc.value)
-    finally:
-        if saved is not None:
-            _sys.modules["langchain_core"] = saved
-        else:
-            _sys.modules.pop("langchain_core", None)
+    Runs out-of-process because a previous in-process tool test caches
+    ``langchain_core.tools`` in ``sys.modules``, so blocking only the
+    top-level module cannot simulate a missing dependency there.
+    """
+    code = (
+        _BLOCKER_PREFIX
+        + "import app.agent.task_tools as tt\n"
+        "try:\n"
+        "    tt.build_task_tools(lambda: None, lambda i: None)\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'uv sync --group agent' in str(exc), str(exc)\n"
+        "    print('hint-ok')\n"
+        "else:\n"
+        "    raise AssertionError('expected RuntimeError')\n"
+    )
+    result = _run_python(code)
+    assert result.returncode == 0, result.stderr
+    assert "hint-ok" in result.stdout
 
 
 def test_blocked_langchain_import_does_not_break_entries() -> None:

@@ -186,7 +186,7 @@ class TaskExecutionService:
         try:
             return self._repo.submit_prepared_job(prepared, submission)
         except ActiveJobConflictError as exc:
-            raise self._conflict_error(access.namespace, exc) from exc
+            raise self._conflict_error(access.namespace, access, exc) from exc
         except sqlite3.Error as exc:
             raise _map_sqlite_error(exc) from exc
 
@@ -355,9 +355,22 @@ class TaskExecutionService:
                 "max_videos exceeds the number of videos registered in the scope",
             )
         selected = videos[: max_videos] if max_videos is not None else videos
+        # Omitted max_output_per_video means the FROZEN base-config value;
+        # the registered scope limit is only an upper bound for explicit
+        # requests, never the default (design §5.2).
+        adaptive = scope.base_config.get("adaptive") or {}
+        base_max_output = adaptive.get("max_output")
+        if (
+            isinstance(base_max_output, int)
+            and not isinstance(base_max_output, bool)
+            and base_max_output >= 1
+        ):
+            default_output = base_max_output
+        else:
+            default_output = scope.max_output_per_video
         max_output = request.max_output_per_video
         if max_output is None:
-            max_output = scope.max_output_per_video
+            max_output = default_output
         elif max_output > scope.max_output_per_video:
             raise ExecutionError(
                 ERROR_INVALID_ARGUMENT,
@@ -389,17 +402,28 @@ class TaskExecutionService:
         )
 
     def _conflict_error(
-        self, namespace: str, exc: ActiveJobConflictError
+        self,
+        namespace: str,
+        access: AccessContext,
+        exc: ActiveJobConflictError,
     ) -> ExecutionError:
-        """Convert a repository conflict, hiding IDs invisible to the host."""
+        """Convert a repository conflict, hiding IDs invisible to the host.
+
+        Visibility follows the FULL current authorization: the conflicting
+        job must carry a tool submission record in this namespace AND its
+        scope must still be in the caller's current allowed set — a
+        revoked scope's job id is never leaked through conflict details.
+        """
         existing_job_id: str | None = None
         if exc.existing_job_id:
             visible = self._repo.conn.execute(
-                "SELECT 1 FROM task_submission_requests "
+                "SELECT job_id, namespace, scope_id FROM task_submission_requests "
                 "WHERE job_id=? AND namespace=?",
                 (exc.existing_job_id, namespace),
             ).fetchone()
-            if visible is not None:
+            if visible is not None and (
+                visible["scope_id"] in access.allowed_scope_ids
+            ):
                 existing_job_id = exc.existing_job_id
         details: dict[str, Any] = {}
         if existing_job_id is not None:
