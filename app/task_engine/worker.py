@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     import threading
 
 from app.task_engine.fingerprints import sha256_file
+from app.task_engine.execution_models import StaleResultError
 from app.task_engine.models import (
     ArtifactRef,
     RetryPolicy,
@@ -393,7 +394,15 @@ class TaskWorker:
         config = normalize_task_config(config)
 
         base = Path(config.get("task_work_dir", "data/task_work"))
-        work_dir = base / stage.stage_name / stage.stage_id
+        # v5: materialize work directories are generation-scoped so an
+        # invalidated generation can never mix recovery files with the
+        # current one.  g0 keeps the legacy unsuffixed path for
+        # compatibility with pre-existing recovery envelopes.
+        if stage.stage_name == "materialize" and stage.result_generation > 0:
+            work_dir = base / stage.stage_name / stage.stage_id / f"g{stage.result_generation}"
+        else:
+            work_dir = base / stage.stage_name / stage.stage_id
+        result_generation = stage.result_generation or 0
 
         # ── Resolve upstream inputs from task_artifacts (the database) ──
         from app.task_engine.artifacts import (
@@ -440,6 +449,7 @@ class TaskWorker:
             config=config,
             stage_id=stage.stage_id,
             inputs=inputs,
+            result_generation=result_generation,
         )
 
     def _try_recover(self, stage: StageRecord, context: StageContext) -> bool:
@@ -469,6 +479,18 @@ class TaskWorker:
             return False
         if data.get("stage_name") != stage.stage_name:
             return False
+
+        # v5: a recovery envelope must belong to the stage's current
+        # result generation.  Envelopes without generation information are
+        # treated as g0; materialize generations >= 1 reject them.
+        if stage.stage_name == "materialize":
+            envelope_generation = data.get("generation", 0)
+            if (
+                isinstance(envelope_generation, bool)
+                or not isinstance(envelope_generation, int)
+                or envelope_generation != (stage.result_generation or 0)
+            ):
+                return False
 
         # Validate every artifact file and build ArtifactRef objects.
         from app.task_engine.fingerprints import sha256_file as _sha
@@ -531,8 +553,13 @@ class TaskWorker:
         try:
             self._commit_stage_result(
                 stage, data["output_key"], tuple(artifacts),
-                outcome, attention_message,
+                outcome, attention_message, context,
             )
+        except StaleResultError:
+            # A recovered result from an outdated generation must end this
+            # old execution instead of being swallowed as "no cache" and
+            # re-run against a stale context.
+            raise
         except Exception:
             return False
         return True
@@ -564,6 +591,9 @@ class TaskWorker:
             "output_key": result.output_key,
             "outcome": outcome,
             "attention_message": attn_msg,
+            # v5: recovery envelopes carry the result generation so an old
+            # envelope can never complete a newer generation.
+            "generation": stage.result_generation or 0,
             "artifacts": [
                 {
                     "artifact_id": a.artifact_id,
@@ -598,7 +628,8 @@ class TaskWorker:
         output_key: str,
         artifacts: tuple[ArtifactRef, ...],
         outcome: str,
-        attention_message: str | None = None,
+        attention_message: str | None,
+        context: StageContext,
     ) -> None:
         """Commit a stage result in a single atomic transaction (P0-1).
 
@@ -606,14 +637,28 @@ class TaskWorker:
         and the crash-recovery path so the two can never drift in their
         status semantics again.  ``outcome`` is validated by the caller
         (already a strict ``StageOutcome``).
+
+        For materialize stages the validated result pair is read once
+        here to build the immutable snapshot payload; the repository
+        performs the lease/generation checks and persists artifacts,
+        snapshot, status and event atomically.
         """
         needs_attn = outcome == "needs_attention"
         msg = attention_message if needs_attn else None
         if needs_attn and not msg:
             msg = f"{stage.stage_name} completed with publish failures"
+        snapshot = None
+        if stage.stage_name == "materialize":
+            from app.task_engine.result_snapshots import prepare_result_snapshot
+
+            snapshot = prepare_result_snapshot(
+                stage, artifacts, outcome, context=context
+            )
         self._repo.complete_stage_with_artifacts(
             stage.stage_id, self._worker_id, output_key, artifacts,
             needs_attention=needs_attn, attention_message=msg,
+            expected_generation=stage.result_generation or 0,
+            result_snapshot=snapshot,
         )
 
     def _insert_artifacts(
@@ -867,8 +912,14 @@ class TaskWorker:
                 )
                 self._commit_stage_result(
                     stage, result.output_key, result.artifacts,
-                    outcome, attn_msg,
+                    outcome, attn_msg, context,
                 )
+        except StaleResultError:
+            # An outdated result (generation moved under us) ends this old
+            # execution: the current generation's state is left untouched
+            # and will be picked up by a fresh claim.
+            heartbeat_stop.set()
+            return True
         except Exception as exc:
             heartbeat_stop.set()
             # P1-4: Only fail the stage if we still hold the lease.

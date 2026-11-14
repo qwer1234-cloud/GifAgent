@@ -785,6 +785,19 @@ def _retry_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
             conn.commit()
             return
 
+        # v5: collect videos with retryable stages BEFORE resetting, so
+        # their materialize results can be invalidated in this same
+        # transaction (a previously succeeded materialize included).
+        affected_videos = [
+            r["video_id"]
+            for r in conn.execute(
+                """SELECT DISTINCT video_id FROM task_stages
+                   WHERE video_id IN (SELECT video_id FROM task_videos WHERE job_id=?)
+                     AND status IN ('failed','needs_attention')""",
+                (job_id,),
+            ).fetchall()
+        ]
+
         stage_cursor = conn.execute(
             "UPDATE task_stages SET status='pending', lease_owner=NULL, lease_expires_at=NULL, "
             "attempt_count=0, last_error_json=NULL, updated_at=? WHERE video_id IN "
@@ -797,6 +810,55 @@ def _retry_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
             (now, job_id),
         )
         video_resets = video_cursor.rowcount
+
+        # Invalidate materialize results for every affected video: bump
+        # the generation, reset the stage, drop the old active artifact
+        # registrations and keep the historical snapshots.  A retry with
+        # nothing to reset never hides a successful result.
+        invalidation_count = 0
+        for video_id in affected_videos:
+            mat_rows = conn.execute(
+                "SELECT stage_id FROM task_stages WHERE video_id=? AND stage_name='materialize'",
+                (video_id,),
+            ).fetchall()
+            for mat_row in mat_rows:
+                conn.execute(
+                    "UPDATE task_stages SET result_generation=result_generation+1, "
+                    "status='pending', output_key=NULL, lease_owner=NULL, "
+                    "lease_expires_at=NULL, last_error_json=NULL, attempt_count=0, "
+                    "retry_at=NULL, updated_at=? WHERE stage_id=?",
+                    (now, mat_row["stage_id"]),
+                )
+                conn.execute(
+                    "DELETE FROM task_artifacts WHERE stage_id=?",
+                    (mat_row["stage_id"],),
+                )
+                # Reopen the video so aggregation re-runs from the pending
+                # stages instead of re-concluding a stale succeeded state.
+                conn.execute(
+                    "UPDATE task_videos SET status='pending', updated_at=? "
+                    "WHERE video_id=? AND status NOT IN "
+                    "('failed','cancelled','needs_attention')",
+                    (now, video_id),
+                )
+                invalidation_count += 1
+        if invalidation_count > 0:
+            conn.execute(
+                "INSERT INTO task_events (kind, payload_json, created_at) "
+                "VALUES (?,?,?)",
+                (
+                    "materialize.invalidated",
+                    json.dumps(
+                        {
+                            "job_id": job_id,
+                            "stage_count": invalidation_count,
+                            "video_count": len(affected_videos),
+                        }
+                    ),
+                    now,
+                ),
+            )
+
         if stage_resets == 0 and video_resets == 0 and row["status"] == "succeeded":
             # Duplicate retry command: leave the successful job untouched.
             conn.execute(

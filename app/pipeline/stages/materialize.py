@@ -338,6 +338,15 @@ def _stage_materialize(
           f"{len(failed_gifs)} verification-failed, "
           f"{len(materialize_failures)} publish-failed GIFs")
 
+    def _published_size(gm: dict) -> int | None:
+        path = gm.get("formal_path")
+        if not path:
+            return None
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return None
+
     # ---- Write PBF (references formal-export GIFs only) ------------
     if cfg.get("potplayer_pbf_enabled", True) and succeeded_formal:
         bookmarks = []
@@ -373,7 +382,12 @@ def _stage_materialize(
             all_failed.append({"clip_id": cid, "reason": "stage_terminal"})
 
     # P0-3: Only reference successfully published GIFs in result JSON.
+    # v5: the result format is explicitly versioned (schema_version=1,
+    # stage=materialize) and successful entries carry the published file
+    # size so the task engine can persist durable result snapshots.
     result_json = {
+        "schema_version": 1,
+        "stage": "materialize",
         "video_name": video_name,
         "video_path": os.path.abspath(video_path),
         "formal_export_dir": os.path.abspath(formal_export_dir),
@@ -386,6 +400,12 @@ def _stage_materialize(
                 "start_ts": gm.get("start_ts"),
                 "end_ts": gm.get("end_ts"),
                 "gif_name": gm.get("gif_name"),
+                "size_bytes": _published_size(gm),
+                **{
+                    field: gm[field]
+                    for field in ("rank", "export_sequence")
+                    if field in gm
+                },
                 **{
                     field: gm[field]
                     for field in ("analysis_record_id", "preexport_key")

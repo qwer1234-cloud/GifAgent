@@ -404,13 +404,15 @@ class TestMaterializeArtifactContract:
             item for item in result["_artifacts"] if item["artifact_kind"] == "result"
         )
         materialized = json.loads(Path(result_artifact["path"]).read_text(encoding="utf-8"))
+        published_path = (export_base / "source" / "clip.gif").resolve()
         assert materialized["succeeded"][0] == {
             "clip_id": "clip-1",
-            "formal_path": str((export_base / "source" / "clip.gif").resolve()),
+            "formal_path": str(published_path),
             "sha256": gif_sha,
             "start_ts": 1.0,
             "end_ts": 5.0,
             "gif_name": "clip.gif",
+            "size_bytes": published_path.stat().st_size,
             **quality_lineage,
         }
 

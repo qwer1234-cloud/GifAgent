@@ -8,6 +8,7 @@ adapters that produce real artifact files.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -194,15 +195,100 @@ def _make_all_adapters(clip_count: int = 2) -> dict:
             clip_id_val="$CLIP_ID",  # placeholder, overridden in run()
             extra_files=[("output.gif", "GIF-BYTES-PLACEHOLDER", "gif_file")],
         ),
-        "materialize": _fake_stage_adapter(
-            "materialize", {"succeeded_clips": [], "failed_clips": []},
-            "result.json", "result",
-        ),
+        "materialize": _make_materialize_adapter(),
     }
 
 
 # But gif_clip needs to know its actual clip_id dynamically.  We need a
 # custom adapter that reads ctx.clip_id.  Let's replace it.
+def _make_materialize_adapter():
+    """Materialize adapter producing a validated v1 result/manifest pair.
+
+    v5 snapshot commits require both a versioned result JSON (with a
+    formal GIF inside the export root) and a materialize manifest.
+    """
+
+    class _MaterializeAdapter:
+        name = "materialize"
+        version = "1"
+
+        def run(self, ctx: StageContext) -> StageResult:
+            ctx.work_dir.mkdir(parents=True, exist_ok=True)
+            config = ctx.config or {}
+            export_base = Path(
+                config.get("export_base_dir") or ctx.work_dir / "export"
+            )
+            formal_dir = export_base / "adaptive_test" / "video"
+            formal_dir.mkdir(parents=True, exist_ok=True)
+
+            gif_path = formal_dir / "output_clip-A.gif"
+            gif_path.write_bytes(b"GIF89a-fake")
+            gif_sha = hashlib.sha256(gif_path.read_bytes()).hexdigest()
+
+            result_doc = {
+                "schema_version": 1,
+                "stage": "materialize",
+                "video_name": ctx.video_path.stem,
+                "video_path": str(ctx.video_path),
+                "formal_export_dir": str(formal_dir),
+                "gif_count": 1,
+                "succeeded": [
+                    {
+                        "clip_id": "clip-A",
+                        "formal_path": str(gif_path),
+                        "sha256": gif_sha,
+                        "start_ts": 1.0,
+                        "end_ts": 5.0,
+                        "gif_name": gif_path.name,
+                        "size_bytes": gif_path.stat().st_size,
+                    }
+                ],
+                "failed": [],
+                "cancelled": [],
+                "gif_clip_terminal_statuses": [],
+            }
+            manifest_doc = {
+                "schema_version": 1,
+                "stage": "materialize",
+                "gif_count": 1,
+                "failed_count": 0,
+                "cancelled_count": 0,
+                "formal_export_dir": str(formal_dir),
+                "output_key": "materialize",
+            }
+
+            result_path = ctx.work_dir / "video_result.json"
+            result_path.write_text(json.dumps(result_doc))
+            manifest_path = ctx.work_dir / "materialize_manifest.json"
+            manifest_path.write_text(json.dumps(manifest_doc))
+
+            def _ref(path, kind):
+                return ArtifactRef(
+                    artifact_id=make_artifact_id(
+                        stage_id=ctx.stage_id, artifact_kind=kind,
+                        clip_id=None, normalized_path=str(path),
+                    ),
+                    job_id=ctx.job_id,
+                    video_id=ctx.video_id,
+                    stage_name="materialize",
+                    clip_id=None,
+                    path=str(path),
+                    sha256=sha256_file(path),
+                    size_bytes=path.stat().st_size,
+                    provenance_json="{}",
+                    stage_id=ctx.stage_id,
+                    artifact_kind=kind,
+                )
+
+            return StageResult(
+                output_key="materialize",
+                artifacts=(_ref(result_path, "result"), _ref(manifest_path, "materialize_manifest")),
+                metrics={"gif_count": 1},
+            )
+
+    return _MaterializeAdapter()
+
+
 def _make_gif_clip_adapter():
     class _GifClipAdapter:
         name = "gif_clip"

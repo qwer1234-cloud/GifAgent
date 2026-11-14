@@ -798,6 +798,12 @@ class TestProductionP14FullE2E:
             "VALUES (?, ?, 'v1', 'rank_dedup', NULL, ?, ?, ?, '{}', ?, ?, 'rank_dedup_manifest')",
             (rd_aid, job.job_id, str(rd_manifest), rd_sha, rd_size, now, rd_stage_id),
         )
+        # v5 claim gate: zero-clip materialize must reference the verified
+        # rank_dedup manifest artifact, not a literal marker.
+        conn.execute(
+            "UPDATE task_stages SET input_key=? WHERE stage_id=?",
+            (f"from:rank_dedup:{rd_aid}", mat_stage.stage_id),
+        )
         conn.execute("UPDATE task_jobs SET status='running' WHERE job_id=?", (job.job_id,))
         conn.commit()
 

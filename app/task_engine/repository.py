@@ -25,9 +25,11 @@ from app.task_engine.execution_models import (
     ExecutionError,
     PreparedJob,
     PreparedSubmission,
+    StaleResultError,
     SubmissionResult,
 )
 from app.task_engine.execution_scopes import scopes_overlap
+from app.task_engine.result_snapshots import ResultSnapshotPayload
 
 _ACTIVE_JOB_STATUSES = ("pending", "leased", "running", "retry_wait", "needs_attention")
 
@@ -542,13 +544,25 @@ class TaskRepository:
                 filters.append(f"stage_name IN ({placeholders})")
                 params.extend(names)
             where = " AND ".join(filters)
-            row = conn.execute(
+            rows = conn.execute(
                 f"""SELECT * FROM task_stages
                    WHERE {where}
                    ORDER BY created_at ASC, stage_id ASC
-                   LIMIT 1""",
+                   LIMIT 25""",
                 params,
-            ).fetchone()
+            ).fetchall()
+            row = None
+            for candidate in rows:
+                if candidate["stage_name"] == "materialize" and not (
+                    self._materialize_dependencies_ready(candidate)
+                ):
+                    # Not yet claimable: upstream gif_clip stages still
+                    # active, or zero-clip evidence missing.  Skip to the
+                    # next candidate; it becomes claimable once the
+                    # dependency check passes inside this transaction.
+                    continue
+                row = candidate
+                break
             if row is None:
                 conn.rollback()
                 return None
@@ -582,7 +596,43 @@ class TaskRepository:
             clip_id=row["clip_id"],
             status="leased",
             attempt_count=attempt_count,
+            result_generation=row["result_generation"] or 0,
         )
+
+    def _materialize_dependencies_ready(self, stage_row: sqlite3.Row) -> bool:
+        """Check materialize claim readiness inside the claim transaction.
+
+        Claimable when every ``gif_clip`` stage of the video is terminal,
+        or when verified rank_dedup zero-clip evidence exists (the
+        materialize stage was created from a validated zero-clip manifest
+        artifact).  ``no gif_clip rows`` alone never proves a legitimate
+        zero result.
+        """
+        video_id = stage_row["video_id"]
+        clip_rows = self._conn.execute(
+            "SELECT status FROM task_stages WHERE video_id=? AND stage_name='gif_clip'",
+            (video_id,),
+        ).fetchall()
+        if clip_rows:
+            terminal = ("succeeded", "failed", "cancelled", "needs_attention")
+            return all(r["status"] in terminal for r in clip_rows)
+        # Zero-clip path: the stage's input_key must reference the
+        # validated rank_dedup manifest artifact recorded at creation.
+        input_key_row = self._conn.execute(
+            "SELECT input_key FROM task_stages WHERE stage_id=?",
+            (stage_row["stage_id"],),
+        ).fetchone()
+        if input_key_row is None:
+            return False
+        input_key = input_key_row["input_key"] or ""
+        if not input_key.startswith("from:rank_dedup:"):
+            return False
+        artifact_id = input_key[len("from:rank_dedup:"):]
+        artifact_row = self._conn.execute(
+            "SELECT 1 FROM task_artifacts WHERE artifact_id=?",
+            (artifact_id,),
+        ).fetchone()
+        return artifact_row is not None
 
     def complete_stage(self, stage_id: str, worker_id: str, output_key: str) -> None:
         now_iso = _iso(_utcnow())
@@ -622,27 +672,30 @@ class TaskRepository:
         artifacts: tuple[ArtifactRef, ...],
         needs_attention: bool = False,
         attention_message: str | None = None,
+        *,
+        expected_generation: int = 0,
+        result_snapshot: ResultSnapshotPayload | None = None,
     ) -> None:
         """Atomically complete a stage and persist its artifacts.
 
-        All artifact file validation (SHA-256, size) must be done by the
-        caller BEFORE calling this method to avoid holding the SQLite
-        write lock during I/O.
+        All artifact file validation (SHA-256, size) and, for materialize,
+        the result snapshot preparation must be done by the caller BEFORE
+        calling this method to avoid holding the SQLite write lock during
+        I/O.
 
         Inside a single ``BEGIN IMMEDIATE`` transaction:
 
         1. Verify stage exists, status allows completion, lease_owner matches.
-        2. Validate artifact ownership (job/video/stage/clip consistency).
-        3. Upsert every artifact with dedup collision detection.
-        4. Update stage to succeeded, clear lease.
-        5. Write stage.completed event.
-        6. One commit.
-
-        If any step fails, the entire transaction rolls back — no partial
-        artifacts are left behind.
+        2. For materialize, verify ``expected_generation`` matches the
+           current ``result_generation`` (raises ``StaleResultError`` on a
+           mismatch) and require a validated result snapshot.
+        3. Validate artifact ownership (job/video/stage/clip consistency).
+        4. Upsert every artifact with dedup collision detection.
+        5. Persist the immutable result snapshot row (materialize only).
+        6. Update stage to its terminal status, clear lease.
+        7. Write the completion event.
+        8. One commit — any failure rolls everything back.
         """
-        import json as _json
-
         from app.task_engine.artifacts import (
             ArtifactCollisionError,
             insert_artifact_dedup,
@@ -656,7 +709,25 @@ class TaskRepository:
             # 1. Re-verify stage ownership inside the transaction.
             stage_row = self._lease_check(stage_id, worker_id)
 
-            # 2. Validate artifact ownership consistency.
+            # 2. Generation check + snapshot requirement (materialize).
+            stage_name = stage_row["stage_name"]
+            current_generation = stage_row["result_generation"] or 0
+            if (
+                stage_name == "materialize"
+                or result_snapshot is not None
+                or expected_generation != 0
+            ):
+                if current_generation != expected_generation:
+                    raise StaleResultError(
+                        stage_id, expected_generation, current_generation
+                    )
+            if stage_name == "materialize" and result_snapshot is None:
+                raise ValueError(
+                    f"materialize stage {stage_id} requires a validated "
+                    f"result snapshot"
+                )
+
+            # 3. Validate artifact ownership consistency.
             video_id = stage_row["video_id"]
             job_row = conn.execute(
                 "SELECT job_id FROM task_videos WHERE video_id=?",
@@ -665,7 +736,6 @@ class TaskRepository:
             if job_row is None:
                 raise ValueError(f"Video {video_id} not found for stage {stage_id}")
             job_id = job_row["job_id"]
-            stage_name = stage_row["stage_name"]
             stage_clip_id = stage_row["clip_id"] or None
 
             for ref in artifacts:
@@ -717,11 +787,15 @@ class TaskRepository:
                         f"!= {stage_clip_id!r}"
                     )
 
-            # 3. Upsert all artifacts (dedup with collision detection).
+            # 4. Upsert all artifacts (dedup with collision detection).
             for ref in artifacts:
                 insert_artifact_dedup(conn, ref)
 
-            # 4. Update stage.  P0-2: needs_attention completes the stage
+            # 5. Persist the immutable snapshot row (materialize only).
+            if result_snapshot is not None:
+                self._insert_result_snapshot(conn, result_snapshot, job_id, video_id)
+
+            # 6. Update stage.  P0-2: needs_attention completes the stage
             # while flagging it for human review (still persists artifacts).
             now_iso = _iso(_utcnow())
             if needs_attention:
@@ -742,7 +816,7 @@ class TaskRepository:
                 (status, output_key, err_json, now_iso, stage_id),
             )
 
-            # 5. Write event.
+            # 7. Write event.
             self._append_event(
                 "stage.needs_attention" if needs_attention else "stage.completed",
                 {
@@ -752,14 +826,67 @@ class TaskRepository:
                     "worker_id": worker_id,
                     "output_key": output_key,
                     "artifact_count": len(artifacts),
+                    "result_generation": current_generation,
                 },
             )
 
-            # 6. Single commit.
+            # 8. Single commit.
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+
+    def _insert_result_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        snapshot: ResultSnapshotPayload,
+        job_id: str,
+        video_id: str,
+    ) -> None:
+        """Insert the immutable snapshot row after field cross-checks."""
+        if snapshot.job_id != job_id or snapshot.video_id != video_id:
+            raise ExecutionError(
+                ERROR_STORAGE_INTEGRITY_ERROR,
+                "result snapshot identity does not match the stage's job/video",
+            )
+        if not isinstance(snapshot.result_bytes, (bytes, bytearray)):
+            raise ExecutionError(
+                ERROR_STORAGE_INTEGRITY_ERROR,
+                "result snapshot payload must carry raw bytes",
+            )
+        if len(snapshot.result_bytes) != snapshot.result_size:
+            raise ExecutionError(
+                ERROR_STORAGE_INTEGRITY_ERROR,
+                "result snapshot size mismatch",
+            )
+        if len(snapshot.manifest_bytes) != snapshot.manifest_size:
+            raise ExecutionError(
+                ERROR_STORAGE_INTEGRITY_ERROR,
+                "manifest snapshot size mismatch",
+            )
+        conn.execute(
+            """INSERT INTO task_result_snapshots
+               (stage_id, generation, job_id, video_id,
+                result_bytes, result_sha256, result_size,
+                manifest_bytes, manifest_sha256, manifest_size,
+                format_version, outcome, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                snapshot.stage_id,
+                snapshot.generation,
+                snapshot.job_id,
+                snapshot.video_id,
+                bytes(snapshot.result_bytes),
+                snapshot.result_sha256,
+                snapshot.result_size,
+                bytes(snapshot.manifest_bytes),
+                snapshot.manifest_sha256,
+                snapshot.manifest_size,
+                snapshot.format_version,
+                snapshot.outcome,
+                _iso(_utcnow()),
+            ),
+        )
 
     def fail_stage(self, stage_id: str, worker_id: str, error: StageError) -> None:
         now = _utcnow()
