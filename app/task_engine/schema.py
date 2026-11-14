@@ -464,8 +464,27 @@ def connect_task_db(path: str | Path | None = None) -> sqlite3.Connection:
     if parent:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL")
+    # busy_timeout must be set before any potentially locking PRAGMA.
     conn.execute("PRAGMA busy_timeout=30000")
+    # ``PRAGMA journal_mode`` does not honor the busy handler, and another
+    # thread may hold the write lock while we connect (concurrent tool
+    # calls / worker init).  Skip the set when the DB is already WAL and
+    # retry briefly otherwise.
+    import time as _time
+
+    for _attempt in range(20):
+        row = conn.execute("PRAGMA journal_mode").fetchone()
+        current = str(row[0]).lower() if row is not None else ""
+        if current == "wal":
+            break
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise
+            _time.sleep(0.05)
     conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
     apply_task_schema(conn)

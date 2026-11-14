@@ -18,6 +18,16 @@ from app.task_engine.models import (
     TaskEvent,
     VideoRecord,
 )
+from app.task_engine.execution_models import (
+    ERROR_DATABASE_BUSY,
+    ERROR_IDEMPOTENCY_CONFLICT,
+    ERROR_STORAGE_INTEGRITY_ERROR,
+    ExecutionError,
+    PreparedJob,
+    PreparedSubmission,
+    SubmissionResult,
+)
+from app.task_engine.execution_scopes import scopes_overlap
 
 _ACTIVE_JOB_STATUSES = ("pending", "leased", "running", "retry_wait", "needs_attention")
 
@@ -95,81 +105,174 @@ class TaskRepository:
         return self._conn
 
     def create_job(self, command: CreateJob) -> JobRecord:
-        job_id = uuid.uuid4().hex
-        now = _iso(_utcnow())
-        directory_key = _directory_key(command.directory)
+        """Compatibility wrapper: freeze endpoints, then submit atomically.
+
+        Endpoint resolution happens here, strictly before the write
+        transaction (same as the legacy implementation).
+        """
+        from app.task_engine.execution_config import prepare_job
+
+        prepared = prepare_job(command)
+        result = self.submit_prepared_job(prepared, submission=None)
+        return JobRecord(
+            job_id=result.job_id,
+            directory=command.directory,
+            status=result.job_status,
+        )
+
+    def assert_no_active_overlap(
+        self,
+        directory: str,
+        video_paths: tuple[str, ...],
+        *,
+        exclude_job_id: str | None = None,
+    ) -> None:
+        """Reject any active job whose scope overlaps this submission.
+
+        Shared by every entry point (tools, HTTP API, Quality Lab and
+        direct ``create_job`` callers).  Must be invoked by a caller that
+        already holds the SQLite write transaction; this method never
+        commits or rolls back.
+        """
+        conn = self._conn
+        rows = conn.execute(
+            """SELECT job_id, directory, config_json FROM task_jobs
+               WHERE status IN ('pending','leased','running',
+                                'retry_wait','needs_attention')"""
+        ).fetchall()
+        new_paths = tuple(video_paths or ())
+        for row in rows:
+            if exclude_job_id is not None and row["job_id"] == exclude_job_id:
+                continue
+            existing_cfg = (
+                json.loads(row["config_json"]) if row["config_json"] else {}
+            )
+            existing_paths = tuple(existing_cfg.get("video_paths") or ())
+            if scopes_overlap(
+                directory, new_paths, row["directory"], existing_paths
+            ):
+                raise ActiveJobConflictError(
+                    f"An active job ({row['job_id']}) with an overlapping "
+                    f"scope already exists (directory {row['directory']!r})",
+                    existing_job_id=row["job_id"],
+                )
+
+    def submit_prepared_job(
+        self,
+        prepared: PreparedJob,
+        submission: PreparedSubmission | None = None,
+    ) -> SubmissionResult:
+        """Atomically submit a prepared job with optional dedup record.
+
+        Inside one ``BEGIN IMMEDIATE`` transaction: same-key re-check →
+        shared overlap check → INSERT job → INSERT submission request →
+        single commit.  Any failure rolls everything back.  No endpoint
+        resolver is ever called inside the transaction.
+        """
+        command = prepared.command
+        config = json.loads(command.config_json) if command.config_json else {}
+        directory = command.directory
+        video_paths = tuple(config.get("video_paths") or ())
         conn = self._conn
         if hasattr(conn, "in_transaction") and conn.in_transaction:
             conn.commit()
-
-        # Compute the scope key from normalized video paths.
-        new_config = json.loads(command.config_json) if command.config_json else {}
-        from app.quality_moe.config import freeze_quality_runtime_config
-
-        new_config = freeze_quality_runtime_config(new_config)
-        resolved_config_json = json.dumps(
-            new_config, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        )
-        new_video_paths_list: list[str] | None = new_config.get("video_paths")
-        new_scope = _scope_key(command.directory, new_video_paths_list)
-
         conn.execute("BEGIN IMMEDIATE")
+        job_id = uuid.uuid4().hex
+        operation_id: str | None = None
         try:
-            # Check ALL active jobs for this directory, comparing scope_keys.
-            # Same scope_key with an active job means a true conflict.
-            active_jobs = self._find_active_jobs(directory_key)
-            for active_job in active_jobs:
-                existing_job_id = active_job["job_id"]
-                existing_cfg = json.loads(active_job["config_json"]) if active_job["config_json"] else {}
-                existing_vp: list[str] | None = existing_cfg.get("video_paths")
-                existing_scope = _scope_key(command.directory, existing_vp)
-                if new_scope == existing_scope:
-                    raise ActiveJobConflictError(
-                        f"An active job ({existing_job_id}) with the same scope "
-                        f"already exists for directory {command.directory!r}",
-                        existing_job_id=existing_job_id,
+            if submission is not None:
+                existing = conn.execute(
+                    "SELECT job_id, operation_id, request_digest, "
+                    "normalized_request_json FROM task_submission_requests "
+                    "WHERE namespace=? AND request_key=?",
+                    (submission.namespace, submission.request_key),
+                ).fetchone()
+                if existing is not None:
+                    if existing["request_digest"] != submission.request_digest:
+                        raise ExecutionError(
+                            ERROR_IDEMPOTENCY_CONFLICT,
+                            "same request_key was already submitted with "
+                            "different parameters",
+                        )
+                    job_row = conn.execute(
+                        "SELECT status, config_json FROM task_jobs WHERE job_id=?",
+                        (existing["job_id"],),
+                    ).fetchone()
+                    if job_row is None:
+                        raise ExecutionError(
+                            ERROR_STORAGE_INTEGRITY_ERROR,
+                            "submission request references a missing job",
+                        )
+                    result = SubmissionResult(
+                        job_id=existing["job_id"],
+                        operation_id=existing["operation_id"],
+                        job_status=job_row["status"],
+                        reused=True,
+                        selected_video_count=_selected_count_from_normalized(
+                            existing["normalized_request_json"]
+                        ),
+                        config_hash=_config_hash_from_json(job_row["config_json"]),
                     )
-                # Different scope_keys are allowed — they target different
-                # video_paths within the same directory (Quality Lab items).
+                    conn.commit()
+                    return result
 
-            try:
+            # Shared cross-entry overlap guard (raises ActiveJobConflictError).
+            self.assert_no_active_overlap(directory, video_paths)
+
+            now = _iso(_utcnow())
+            initialization_state = (
+                "uninitialized" if submission is not None else "legacy"
+            )
+            conn.execute(
+                """INSERT INTO task_jobs
+                   (job_id, directory, directory_key, config_json, job_limit,
+                    extensions, status, initialization_state, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?, 'pending', ?, ?, ?)""",
+                (
+                    job_id,
+                    command.directory,
+                    _directory_key(command.directory),
+                    command.config_json,
+                    command.limit,
+                    command.extensions,
+                    initialization_state,
+                    now,
+                    now,
+                ),
+            )
+            if submission is not None:
+                operation_id = "op_" + uuid.uuid4().hex
                 conn.execute(
-                    """INSERT INTO task_jobs
-                       (job_id, directory, directory_key, config_json, job_limit,
-                        extensions, status, created_at, updated_at)
-                       VALUES (?,?,?,?,?,?, 'pending', ?, ?)""",
+                    """INSERT INTO task_submission_requests
+                       (namespace, request_key, operation_id, request_digest,
+                        scope_id, scope_revision, normalized_request_json,
+                        input_contract_version, job_id, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
                     (
+                        submission.namespace,
+                        submission.request_key,
+                        operation_id,
+                        submission.request_digest,
+                        submission.scope_id,
+                        submission.scope_revision,
+                        submission.normalized_request_json,
+                        1,
                         job_id,
-                        command.directory,
-                        directory_key,
-                        resolved_config_json,
-                        command.limit,
-                        command.extensions,
-                        now,
                         now,
                     ),
                 )
-            except sqlite3.IntegrityError as exc:
-                # The partial unique index is a backstop for races against
-                # other connections.  Re-check all active jobs.
-                active_jobs2 = self._find_active_jobs(directory_key)
-                for aj in active_jobs2:
-                    aj_cfg = json.loads(aj["config_json"]) if aj["config_json"] else {}
-                    aj_vp: list[str] | None = aj_cfg.get("video_paths")
-                    aj_scope = _scope_key(command.directory, aj_vp)
-                    if new_scope == aj_scope:
-                        raise ActiveJobConflictError(
-                            f"An active job ({aj['job_id']}) with the same scope "
-                            f"already exists for directory {command.directory!r}",
-                            existing_job_id=aj["job_id"],
-                        ) from exc
-                # Re-raise if no scope match found (genuine integrity error).
-                raise
             conn.commit()
         except Exception:
             conn.rollback()
             raise
-        return JobRecord(job_id=job_id, directory=command.directory, status="pending")
+        return SubmissionResult(
+            job_id=job_id,
+            operation_id=operation_id,
+            job_status="pending",
+            reused=False,
+            selected_video_count=len(video_paths),
+            config_hash=prepared.config_hash,
+        )
 
     def append_command(self, job_id: str, kind: str, payload: dict[str, Any]) -> str:
         command_id = uuid.uuid4().hex
@@ -639,3 +742,20 @@ class TaskRepository:
         )
         # An INSERT always produces a rowid; typeshed types it as int | None.
         return cast(int, cursor.lastrowid)
+
+
+def _selected_count_from_normalized(normalized_request_json: str) -> int:
+    try:
+        payload = json.loads(normalized_request_json) if normalized_request_json else {}
+        paths = payload.get("selected_video_paths") or []
+        return len(paths)
+    except (json.JSONDecodeError, TypeError):
+        return 0
+
+
+def _config_hash_from_json(config_json: str | None) -> str:
+    try:
+        config = json.loads(config_json) if config_json else {}
+        return str(config.get("config_hash", "") or "")
+    except json.JSONDecodeError:
+        return ""

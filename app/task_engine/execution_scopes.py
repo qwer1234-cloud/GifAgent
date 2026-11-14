@@ -16,8 +16,7 @@ from __future__ import annotations
 import json
 import os
 from copy import deepcopy
-from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.task_engine.execution_models import (
     ERROR_INVALID_ARGUMENT,
@@ -27,7 +26,9 @@ from app.task_engine.execution_models import (
     ScopeSnapshot,
 )
 from app.task_engine.fingerprints import canonical_hash
-from app.task_engine.repository import TaskRepository
+
+if TYPE_CHECKING:
+    from app.task_engine.repository import TaskRepository
 
 # Sections whose ``base_url`` may hold an auto-resolved ephemeral endpoint.
 _ENDPOINT_SECTION_PATHS: tuple[tuple[str, ...], ...] = (

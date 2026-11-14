@@ -11,8 +11,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.config import load_config
-from app.quality_lab.config_builder import deep_merge, normalize_task_config
-from app.services.action_config import freeze_action_config
+from app.task_engine.execution_models import (
+    ERROR_DATABASE_BUSY,
+    ExecutionError,
+    LegacySubmissionRequest,
+)
+from app.task_engine.execution_service import TaskExecutionService
 from app.task_engine.models import CreateJob, JobStatus
 from app.task_engine.repository import (
     ActiveJobConflictError,
@@ -153,39 +157,28 @@ def create_job(
     body: CreateJobRequest,
     repo: TaskRepository = Depends(get_task_repo),
 ):
-    """Create a new task job for the given directory."""
+    """Create a new task job for the given directory.
+
+    Config loading (with the historical empty-config fallback) and
+    directory resolution stay in the route; the shared, framework-
+    agnostic submission logic lives in ``TaskExecutionService``.
+    """
     try:
         directory = _resolve_directory(body.directory)
         try:
             full_config = load_config()
         except Exception:
             full_config = {}
-        # P1-1: Deep merge overrides into full config before adding metadata.
-        merged_config = deep_merge(full_config, body.config_json or {})
-        merged_config["video_paths"] = body.video_paths
-        merged_config["_task"] = {
-            "limit": body.limit,
-            "extensions": body.extensions,
-        }
-        normalized = normalize_task_config(merged_config)
-        _, action_config_hash = freeze_action_config(
-            normalized.get("adaptive", {})
-        )
-        normalized["action_config_hash"] = action_config_hash
-        # P1-3 (fourth-review §8): recompute config_hash from the FINAL
-        # merged business config AFTER deep-merge + metadata + normalize.
-        # Never trust a config_hash carried in the request body - it can
-        # only be used as an expected comparison value, not the final value.
-        from app.quality_lab.config_builder import compute_business_config_hash
-        normalized["config_hash"] = compute_business_config_hash(normalized)
-        config_json = json.dumps(normalized)
-        job = repo.create_job(
-            CreateJob(
+        service = TaskExecutionService(repo)
+        job = service.create_legacy(
+            LegacySubmissionRequest(
                 directory=directory,
-                config_json=config_json,
+                config_json=body.config_json or {},
+                video_paths=body.video_paths,
                 limit=body.limit,
                 extensions=body.extensions,
-            )
+            ),
+            base_config=full_config,
         )
     except ActiveJobConflictError as exc:
         raise HTTPException(
@@ -195,6 +188,10 @@ def create_job(
                 "existing_job_id": exc.existing_job_id,
             },
         )
+    except ExecutionError as exc:
+        if exc.code == ERROR_DATABASE_BUSY:
+            raise HTTPException(status_code=503, detail=exc.to_dict())
+        raise HTTPException(status_code=500, detail=exc.to_dict())
     except HTTPException:
         raise
     except sqlite3.Error:
