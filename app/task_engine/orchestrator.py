@@ -22,7 +22,11 @@ from typing import Any
 
 from app.task_engine.fingerprints import fingerprint_video
 from app.task_engine.models import StageName
-from app.task_engine.repository import TaskRepository
+from app.task_engine.repository import (
+    ActiveJobConflictError,
+    StaleInitializationError,
+    TaskRepository,
+)
 from app.services.desktop_export_sync import request_background_sync
 
 # ---------------------------------------------------------------------------
@@ -101,16 +105,25 @@ def initialize_job(repo: TaskRepository, job_id: str) -> list[str]:
     If the job's ``config_json`` contains a ``video_paths`` list, discovery is
     scoped to those specific paths (used by Quality Lab single-video items).
 
+    Strict (tool-submitted) jobs never scan the directory: the frozen
+    submission list is verified file-by-file instead, missing media moves
+    the job to ``needs_attention`` with a ``SOURCE_MISSING`` error, and
+    success is committed atomically with the frozen digest re-checked.
+
     Safe to call multiple times — already-initialised jobs are skipped.
     """
     job = repo.conn.execute(
-        "SELECT status, directory, extensions, job_limit, config_json FROM task_jobs WHERE job_id=?",
+        "SELECT status, directory, extensions, job_limit, config_json, initialization_state "
+        "FROM task_jobs WHERE job_id=?",
         (job_id,),
     ).fetchone()
     if job is None:
         raise ValueError(f"Job not found: {job_id}")
     if job["status"] != "pending":
         return _videos_for_job(repo, job_id)
+
+    if job["initialization_state"] == "uninitialized":
+        return _initialize_strict_job(repo, job_id)
 
     directory = job["directory"]
     extensions = job["extensions"] or ""
@@ -144,13 +157,104 @@ def initialize_job(repo: TaskRepository, job_id: str) -> list[str]:
     return videos
 
 
+def _initialize_strict_job(repo: TaskRepository, job_id: str) -> list[str]:
+    """Verify the frozen submission list and commit initialization.
+
+    File I/O (readability + fingerprints) happens outside any
+    transaction; the commit re-checks pending/uninitialized + digest in a
+    single short transaction.  Missing or unreadable media records a
+    ``SOURCE_MISSING`` error via ``record_initialization_error`` and
+    leaves no partial rows.
+    """
+    from app.task_engine.execution_models import (
+        ERROR_SOURCE_MISSING,
+        ERROR_STORAGE_INTEGRITY_ERROR,
+        ExecutionError,
+        PreparedVideo,
+    )
+
+    request_row = repo.conn.execute(
+        "SELECT request_digest, normalized_request_json FROM task_submission_requests "
+        "WHERE job_id=?",
+        (job_id,),
+    ).fetchone()
+    if request_row is None:
+        repo.record_initialization_error(
+            job_id,
+            ExecutionError(
+                ERROR_STORAGE_INTEGRITY_ERROR,
+                "strict job has no submission record",
+            ),
+        )
+        return []
+    try:
+        payload = json.loads(request_row["normalized_request_json"])
+    except json.JSONDecodeError as exc:
+        repo.record_initialization_error(
+            job_id,
+            ExecutionError(
+                ERROR_STORAGE_INTEGRITY_ERROR,
+                f"unreadable submission record: {exc}",
+            ),
+        )
+        return []
+    selected = list(payload.get("selected_video_paths") or [])
+    if not selected:
+        repo.record_initialization_error(
+            job_id,
+            ExecutionError(
+                ERROR_STORAGE_INTEGRITY_ERROR,
+                "submission record has an empty frozen video list",
+            ),
+        )
+        return []
+
+    prepared: list[PreparedVideo] = []
+    missing: list[str] = []
+    for path in selected:
+        try:
+            if os.path.isfile(path):
+                prepared.append(
+                    PreparedVideo(path=path, fingerprint=fingerprint_video(path))
+                )
+            else:
+                missing.append(path)
+        except OSError:
+            missing.append(path)
+
+    if missing:
+        repo.record_initialization_error(
+            job_id,
+            ExecutionError(
+                ERROR_SOURCE_MISSING,
+                f"{len(missing)} selected video(s) are missing or unreadable",
+                details={"missing_paths": missing},
+            ),
+        )
+        return []
+
+    try:
+        repo.commit_strict_initialization(
+            job_id, request_row["request_digest"], tuple(prepared)
+        )
+    except StaleInitializationError:
+        # The job moved on (cancel / other worker) — nothing to record.
+        return []
+    return [video.path for video in prepared]
+
+
 def advance_job(repo: TaskRepository, job_id: str) -> str:
     """Check each video's progress and create next stages where needed.
 
     Returns the current job status after advancing.
+
+    Strict (tool-submitted) jobs that are not yet initialized never
+    aggregate an empty video set: every strict-uninitialized path returns
+    the current status immediately so a missing directory can never be
+    aggregated into a false ``succeeded``.
     """
     job = repo.conn.execute(
-        "SELECT status FROM task_jobs WHERE job_id=?",
+        "SELECT status, initialization_state FROM task_jobs WHERE job_id=?",
         (job_id,),
     ).fetchone()
     if job is None:
@@ -177,12 +281,27 @@ def advance_job(repo: TaskRepository, job_id: str) -> str:
         _retry_job(repo, job_id, retry["command_id"])
         # After retry, the job may be back to running. Re-read status.
         job = repo.conn.execute(
-            "SELECT status FROM task_jobs WHERE job_id=?", (job_id,),
+            "SELECT status, initialization_state FROM task_jobs WHERE job_id=?", (job_id,),
         ).fetchone()
         current_status = job["status"] if job else current_status
 
     if current_status in _TERMINAL_STATES:
         return current_status
+
+    # Strict-uninitialized guard: never aggregate an empty video set, on
+    # every entry path (not only right after retry).
+    if (
+        job["initialization_state"] == "uninitialized"
+    ):
+        return current_status
+
+    # Strict-complete integrity: the frozen submission list must still be
+    # fully present as video rows; a mismatch is a storage integrity
+    # problem, never a zero-result success.
+    if job["initialization_state"] == "complete":
+        if _strict_complete_video_set_matches(repo, job_id) is False:
+            _record_job_integrity_error(repo, job_id)
+            return "needs_attention"
 
     # For each video, create the next pending stage if the current one succeeded.
     videos = repo.conn.execute(
@@ -586,30 +705,192 @@ def _cancel_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
 
 
 def _retry_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
-    """Reset failed/needs_attention stages and videos to pending.  Owns its own transaction."""
+    """Reset failed/needs_attention stages and videos to pending.
+
+    Owns its own transaction.  Retry safety rules:
+
+    - Strict uninitialized jobs return to ``pending`` (never ``running``)
+      so the next worker round re-verifies the frozen list; the same
+      round never aggregates or creates stages.
+    - Reactivation first runs the shared overlap guard; a conflict only
+      marks the command failed and persists an event — job/stage state is
+      untouched.
+    - A duplicate retry with nothing to reset never disturbs a succeeded
+      job.
+    """
     _ensure_no_open_txn(repo)
-    repo.conn.execute("BEGIN IMMEDIATE")
+    conn = repo.conn
+    conn.execute("BEGIN IMMEDIATE")
     try:
         now = _now_iso()
-        repo.conn.execute(
+        row = conn.execute(
+            "SELECT status, initialization_state, directory, config_json "
+            "FROM task_jobs WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            raise ValueError(f"Job not found: {job_id}")
+
+        # Shared cross-entry overlap guard for reactivation.
+        config = json.loads(row["config_json"]) if row["config_json"] else {}
+        video_paths = tuple(config.get("video_paths") or ())
+        try:
+            repo.assert_no_active_overlap(
+                row["directory"], video_paths, exclude_job_id=job_id
+            )
+        except ActiveJobConflictError:
+            conn.execute(
+                "UPDATE task_commands SET status='failed' WHERE command_id=?",
+                (command_id,),
+            )
+            conn.execute(
+                "INSERT INTO task_events (kind, payload_json, created_at) "
+                "VALUES (?,?,?)",
+                (
+                    "job.retry_conflict",
+                    json.dumps(
+                        {
+                            "job_id": job_id,
+                            "reason": "overlapping active job blocks retry",
+                        }
+                    ),
+                    now,
+                ),
+            )
+            conn.commit()
+            return
+
+        if row["initialization_state"] == "uninitialized":
+            # Strict not-yet-initialized: back to pending for a fresh
+            # frozen-list verification round; clear the init error.
+            conn.execute(
+                "UPDATE task_jobs SET status='pending', last_error_json=NULL, "
+                "updated_at=? WHERE job_id=?",
+                (now, job_id),
+            )
+            conn.execute(
+                "UPDATE task_commands SET status='completed' WHERE command_id=?",
+                (command_id,),
+            )
+            conn.execute(
+                "INSERT INTO task_events (kind, payload_json, created_at) "
+                "VALUES (?,?,?)",
+                (
+                    "job.retrying",
+                    json.dumps({"job_id": job_id, "initialization": "strict"}),
+                    now,
+                ),
+            )
+            conn.commit()
+            return
+
+        stage_cursor = conn.execute(
             "UPDATE task_stages SET status='pending', lease_owner=NULL, lease_expires_at=NULL, "
             "attempt_count=0, last_error_json=NULL, updated_at=? WHERE video_id IN "
             "(SELECT video_id FROM task_videos WHERE job_id=?) AND status IN ('failed','needs_attention')",
             (now, job_id),
         )
-        repo.conn.execute(
+        stage_resets = stage_cursor.rowcount
+        video_cursor = conn.execute(
             "UPDATE task_videos SET status='pending', updated_at=? WHERE job_id=? AND status IN ('failed','needs_attention')",
             (now, job_id),
         )
-        repo.conn.execute("UPDATE task_jobs SET status='running', updated_at=? WHERE job_id=?", (now, job_id))
-        repo.conn.execute("UPDATE task_commands SET status='completed' WHERE command_id=?", (command_id,))
-        repo.conn.execute(
+        video_resets = video_cursor.rowcount
+        if stage_resets == 0 and video_resets == 0 and row["status"] == "succeeded":
+            # Duplicate retry command: leave the successful job untouched.
+            conn.execute(
+                "UPDATE task_commands SET status='completed' WHERE command_id=?",
+                (command_id,),
+            )
+            conn.execute(
+                "INSERT INTO task_events (kind, payload_json, created_at) "
+                "VALUES (?,?,?)",
+                (
+                    "job.retry_noop",
+                    json.dumps({"job_id": job_id, "reason": "nothing to retry"}),
+                    now,
+                ),
+            )
+            conn.commit()
+            return
+        conn.execute(
+            "UPDATE task_jobs SET status='running', updated_at=? WHERE job_id=?",
+            (now, job_id),
+        )
+        conn.execute(
+            "UPDATE task_commands SET status='completed' WHERE command_id=?",
+            (command_id,),
+        )
+        conn.execute(
             "INSERT INTO task_events (kind, payload_json, created_at) VALUES (?,?,?)",
             ("job.retrying", json.dumps({"job_id": job_id}), now),
         )
-        repo.conn.commit()
+        conn.commit()
     except Exception:
-        repo.conn.rollback()
+        conn.rollback()
+        raise
+
+
+def _strict_complete_video_set_matches(repo: TaskRepository, job_id: str) -> bool:
+    """Compare stored video paths against the frozen submission list."""
+    request_row = repo.conn.execute(
+        "SELECT normalized_request_json FROM task_submission_requests WHERE job_id=?",
+        (job_id,),
+    ).fetchone()
+    if request_row is None:
+        return False
+    try:
+        payload = json.loads(request_row["normalized_request_json"])
+    except json.JSONDecodeError:
+        return False
+    expected = set(payload.get("selected_video_paths") or [])
+    rows = repo.conn.execute(
+        "SELECT path FROM task_videos WHERE job_id=?", (job_id,)
+    ).fetchall()
+    actual = {row["path"] for row in rows}
+    return actual == expected
+
+
+def _record_job_integrity_error(repo: TaskRepository, job_id: str) -> None:
+    """Move a running strict job with a corrupt video set to needs_attention.
+
+    Only applies while the job is non-terminal so a cancelled/succeeded
+    job is never overwritten by a late integrity observation.
+    """
+    _ensure_no_open_txn(repo)
+    conn = repo.conn
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        now = _now_iso()
+        row = conn.execute(
+            "SELECT status FROM task_jobs WHERE job_id=?", (job_id,)
+        ).fetchone()
+        if row is None or row["status"] in _TERMINAL_STATES:
+            conn.rollback()
+            return
+        error_payload = {
+            "code": "STORAGE_INTEGRITY_ERROR",
+            "message": "stored video rows no longer match the frozen submission list",
+            "retryable": False,
+            "details": {},
+        }
+        conn.execute(
+            "UPDATE task_jobs SET status='needs_attention', last_error_json=?, updated_at=? "
+            "WHERE job_id=?",
+            (json.dumps(error_payload), now, job_id),
+        )
+        conn.execute(
+            "INSERT INTO task_events (kind, payload_json, created_at) VALUES (?,?,?)",
+            (
+                "job.integrity_error",
+                json.dumps({"job_id": job_id, "code": "STORAGE_INTEGRITY_ERROR"}),
+                now,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
         raise
 
 

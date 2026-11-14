@@ -663,13 +663,19 @@ class TaskWorker:
         """Discover videos and create stages for any ``pending`` jobs.
 
         Returns the number of jobs initialised (0 if none were pending).
-        Skips jobs whose directory does not exist (they will be handled
-        by the API or by manual intervention).
+        Legacy jobs whose directory does not exist are skipped (they will
+        be handled by the API or by manual intervention).  Strict
+        (tool-submitted) jobs are always initialized: a missing directory
+        becomes a conditional ``needs_attention`` write with a persisted
+        ``SOURCE_MISSING`` error instead of an endless pending loop.
         """
+        from app.task_engine.execution_models import ERROR_INTERNAL_ERROR, ExecutionError
         from app.task_engine.orchestrator import advance_job, initialize_job
+        from app.task_engine.repository import StaleInitializationError
 
         rows = self._repo.conn.execute(
-            "SELECT job_id, directory FROM task_jobs WHERE status='pending' LIMIT 10"
+            "SELECT job_id, directory, initialization_state FROM task_jobs "
+            "WHERE status='pending' LIMIT 10"
         ).fetchall()
         if not rows:
             return 0
@@ -678,21 +684,41 @@ class TaskWorker:
         for row in rows:
             job_id = row["job_id"]
             directory = row["directory"]
-            # Skip jobs whose directory does not exist — these were created
-            # programmatically (e.g. in tests) and will be initialised by
-            # whoever created them, or via a retry command.
-            if not os.path.isdir(directory):
+            is_strict = row["initialization_state"] == "uninitialized"
+            # Skip legacy jobs whose directory does not exist — these were
+            # created programmatically (e.g. in tests) and will be
+            # initialised by whoever created them, or via a retry command.
+            # Strict jobs must never be skipped: they carry a frozen list
+            # that must be verified.
+            if not is_strict and not os.path.isdir(directory):
                 continue
             try:
                 initialize_job(self._repo, job_id)
                 advance_job(self._repo, job_id)
                 count += 1
-            except Exception:
-                self._repo.conn.execute(
-                    "UPDATE task_jobs SET status='needs_attention', updated_at=? WHERE job_id=?",
-                    (_iso(_utcnow()), job_id),
-                )
-                self._repo.conn.commit()
+            except StaleInitializationError:
+                # The job moved on mid-initialization; nothing to record.
+                count += 1
+            except Exception as exc:
+                if is_strict:
+                    # Route strict failures through the conditional write
+                    # so a late observation can never overwrite a cancel.
+                    try:
+                        self._repo.record_initialization_error(
+                            job_id,
+                            ExecutionError(
+                                ERROR_INTERNAL_ERROR,
+                                f"strict initialization failed: {exc}",
+                            ),
+                        )
+                    except Exception:
+                        pass
+                else:
+                    self._repo.conn.execute(
+                        "UPDATE task_jobs SET status='needs_attention', updated_at=? WHERE job_id=?",
+                        (_iso(_utcnow()), job_id),
+                    )
+                    self._repo.conn.commit()
         return count
 
     def _consume_pending_commands(self) -> int:

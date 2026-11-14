@@ -50,6 +50,22 @@ class StageNotFoundError(TaskEngineError):
     pass
 
 
+class StaleInitializationError(TaskEngineError):
+    """A late initialization success tried to commit against a job that
+    already moved on (cancelled, terminal, or initialized by another
+    worker).  Callers must treat this as a no-op signal, never as a
+    media failure."""
+
+    def __init__(self, job_id: str, status: str, state: str):
+        super().__init__(
+            f"job {job_id!r} is no longer pending/uninitialized "
+            f"(status={status!r}, initialization_state={state!r})"
+        )
+        self.job_id = job_id
+        self.status = status
+        self.initialization_state = state
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -156,6 +172,149 @@ class TaskRepository:
                     f"scope already exists (directory {row['directory']!r})",
                     existing_job_id=row["job_id"],
                 )
+
+    def commit_strict_initialization(
+        self,
+        job_id: str,
+        expected_request_digest: str,
+        videos: tuple[PreparedVideo, ...],
+    ) -> None:
+        """Atomically finish strict initialization in one short transaction.
+
+        Re-verifies the job is still ``pending``/``uninitialized`` and
+        that the frozen submission digest is unchanged, then batch-inserts
+        every video row and its ``discover`` stage, flips
+        ``initialization_state`` to ``complete`` and the job to
+        ``running``, and clears the initialization error.  Any failure
+        rolls back — no partial video/stage rows survive.
+
+        Raises ``StaleInitializationError`` when the job moved on while
+        the caller was doing out-of-transaction file verification.
+        """
+        if not videos:
+            raise ExecutionError(
+                ERROR_STORAGE_INTEGRITY_ERROR,
+                "strict initialization requires at least one prepared video",
+            )
+        conn = self._conn
+        if hasattr(conn, "in_transaction") and conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT status, initialization_state FROM task_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Job not found: {job_id}")
+            if (
+                row["status"] != "pending"
+                or row["initialization_state"] != "uninitialized"
+            ):
+                raise StaleInitializationError(
+                    job_id, row["status"], row["initialization_state"]
+                )
+            request_row = conn.execute(
+                "SELECT request_digest FROM task_submission_requests WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if request_row is None or request_row["request_digest"] != expected_request_digest:
+                raise ExecutionError(
+                    ERROR_STORAGE_INTEGRITY_ERROR,
+                    "submission digest changed before strict initialization",
+                )
+
+            now = _iso(_utcnow())
+            for video in videos:
+                video_id = uuid.uuid4().hex
+                conn.execute(
+                    """INSERT INTO task_videos
+                       (video_id, job_id, path, fingerprint, status, created_at, updated_at)
+                       VALUES (?,?,?,?, 'pending', ?, ?)""",
+                    (video_id, job_id, video.path, video.fingerprint, now, now),
+                )
+                conn.execute(
+                    """INSERT INTO task_stages
+                       (stage_id, video_id, stage_name, clip_id, input_key, status,
+                        attempt_count, created_at, updated_at)
+                       VALUES (?,?, 'discover', NULL, ?, 'pending', 0, ?, ?)""",
+                    (
+                        uuid.uuid4().hex,
+                        video_id,
+                        f"input:{os.path.basename(video.path)}",
+                        now,
+                        now,
+                    ),
+                )
+            conn.execute(
+                "UPDATE task_jobs SET status='running', "
+                "initialization_state='complete', last_error_json=NULL, "
+                "updated_at=? WHERE job_id=?",
+                (now, job_id),
+            )
+            self._append_event(
+                "job.initialized",
+                {
+                    "job_id": job_id,
+                    "video_count": len(videos),
+                    "initialization": "strict",
+                },
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def record_initialization_error(self, job_id: str, error: ExecutionError) -> None:
+        """Persist a strict initialization failure conditionally.
+
+        Applies only while the job is still ``pending`` +
+        ``uninitialized``: late observations after a cancellation (or any
+        other state change) are silently ignored.  Owns one short
+        transaction.
+        """
+        conn = self._conn
+        if hasattr(conn, "in_transaction") and conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT status, initialization_state FROM task_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Job not found: {job_id}")
+            if (
+                row["status"] != "pending"
+                or row["initialization_state"] != "uninitialized"
+            ):
+                conn.rollback()
+                return
+            now = _iso(_utcnow())
+            error_payload = {
+                "code": error.code,
+                "message": error.message,
+                "retryable": error.retryable,
+                "details": error.details,
+            }
+            conn.execute(
+                "UPDATE task_jobs SET status='needs_attention', "
+                "initialization_state='uninitialized', last_error_json=?, "
+                "updated_at=? WHERE job_id=?",
+                (json.dumps(error_payload), now, job_id),
+            )
+            self._append_event(
+                "job.initialization_failed",
+                {
+                    "job_id": job_id,
+                    "code": error.code,
+                    "missing_paths": list(error.details.get("missing_paths") or []),
+                },
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     def submit_prepared_job(
         self,
