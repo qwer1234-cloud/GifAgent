@@ -51,6 +51,22 @@ _MATERIALIZE_HIDDEN_STATUSES = (
 )
 
 
+def _load_snapshot_blobs(
+    conn: sqlite3.Connection, stage_id: str, generation: int
+) -> sqlite3.Row | None:
+    """Load the two validated snapshot blobs (single observable seam).
+
+    Called only AFTER the recorded and actual sizes passed both the
+    per-file and the cumulative limits; tests observe this seam to assert
+    rejected blobs are never loaded into memory.
+    """
+    return conn.execute(
+        "SELECT result_bytes, manifest_bytes FROM task_result_snapshots "
+        "WHERE stage_id=? AND generation=?",
+        (stage_id, generation),
+    ).fetchone()
+
+
 class JobResultReader:
     """Reads authorized result pages; internal query helper."""
 
@@ -242,9 +258,13 @@ def _read_video_snapshot(
         return None
 
     generation = int(stage_row["result_generation"] or 0)
+    # Two-phase read inside the same transaction: size metadata first
+    # (``length()`` never loads the blobs), limits enforced, and only then
+    # are the blobs fetched through the observable seam.
     row = conn.execute(
-        "SELECT result_bytes, result_sha256, result_size, manifest_bytes, "
-        "manifest_sha256, manifest_size, format_version "
+        "SELECT result_sha256, result_size, manifest_sha256, manifest_size, "
+        "length(result_bytes) AS result_len, "
+        "length(manifest_bytes) AS manifest_len "
         "FROM task_result_snapshots WHERE stage_id=? AND generation=?",
         (stage_row["stage_id"], generation),
     ).fetchone()
@@ -265,9 +285,26 @@ def _read_video_snapshot(
 
     result_size = int(row["result_size"] or 0)
     manifest_size = int(row["manifest_size"] or 0)
+    result_len = int(row["result_len"] or 0)
+    manifest_len = int(row["manifest_len"] or 0)
     combined = result_size + manifest_size
-    # Cumulative per-job limit: checked BEFORE loading any blob, on the
-    # recorded sizes only (never after a full load).
+
+    # Per-file caps on BOTH the recorded sizes and the actual stored byte
+    # lengths — all known before any blob is loaded.
+    for label, recorded, actual in (
+        ("result snapshot", result_size, result_len),
+        ("manifest snapshot", manifest_size, manifest_len),
+    ):
+        if recorded > MAX_SNAPSHOT_JSON_BYTES or actual > MAX_SNAPSHOT_JSON_BYTES:
+            issues.append(
+                {
+                    "code": ERROR_RESULT_TOO_LARGE,
+                    "video_id": video_id,
+                    "message": f"stored {label} exceeds the 16 MiB limit",
+                }
+            )
+            return None
+    # Cumulative per-job limit, also strictly before any blob is loaded.
     if running_total[0] + combined > MAX_JOB_SNAPSHOT_BYTES:
         issues.append(
             {
@@ -277,22 +314,30 @@ def _read_video_snapshot(
             }
         )
         return None
-    for label, size in (
-        ("result snapshot", result_size),
-        ("manifest snapshot", manifest_size),
-    ):
-        if size > MAX_SNAPSHOT_JSON_BYTES:
-            issues.append(
-                {
-                    "code": ERROR_RESULT_TOO_LARGE,
-                    "video_id": video_id,
-                    "message": f"stored {label} exceeds the 16 MiB limit",
-                }
-            )
-            return None
+    # The recorded sizes must agree with the actual stored byte lengths
+    # before anything is loaded.
+    if result_len != result_size or manifest_len != manifest_size:
+        issues.append(
+            {
+                "code": ERROR_RESULT_INTEGRITY_ERROR,
+                "video_id": video_id,
+                "message": "stored snapshot size does not match its record",
+            }
+        )
+        return None
 
-    blob = bytes(row["result_bytes"])
-    manifest_blob = bytes(row["manifest_bytes"] or b"")
+    blob_row = _load_snapshot_blobs(conn, stage_row["stage_id"], generation)
+    if blob_row is None:
+        issues.append(
+            {
+                "code": ERROR_RESULT_INTEGRITY_ERROR,
+                "video_id": video_id,
+                "message": "snapshot row disappeared during the read view",
+            }
+        )
+        return None
+    blob = bytes(blob_row["result_bytes"])
+    manifest_blob = bytes(blob_row["manifest_bytes"] or b"")
     if len(blob) != result_size:
         issues.append(
             {

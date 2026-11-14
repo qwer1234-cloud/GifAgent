@@ -161,3 +161,22 @@ Review 顺带指出的测试缺陷（`test_optional_dependency.py` 顺序依赖�
 - `pytest tests/task_engine tests/agent -q` → **546 passed**（含全部专项与真实媒体链路）。
 - `mypy app/services` → **Success: no issues found in 64 source files**。
 - 全套 `pytest tests/ -q` → **`2 failed, 2794 passed, 2 skipped`**（失败项仍为 Agent.md 既有基线故障：`test_preview_does_not_publish`、FTS rebuild 契约；无新增故障）。
+
+## 10. Review 第三轮修复（2026-11-14）
+
+复审指出上一轮的"加载前检查"不成立：快照 `SELECT` 本身携带两份 BLOB，`fetchone()` 时已全部进入 Python 内存，大小检查发生在加载之后。修复：
+
+- 快照读取改为**同一读事务内两段式**：先以 `length(result_bytes)` / `length(manifest_bytes)` 查询记录大小与实际存储字节长度（不加载 BLOB），依次检查单份 16 MiB（记录值与实际值都查）、累计 64 MiB、记录值与实际值一致性；全部通过后才经 `_load_snapshot_blobs`（独立加载点）取 BLOB。
+- 回归测试升级为直接观测加载点：`test_cumulative_64mib_limit_enforced_across_videos` 现在断言 `loaded["blobs"] == 4` 且累计加载字节 ≤ 64 MiB——被拒绝的第五份 BLOB 确认从未进入内存（此前实现下该断言会得到 5 次加载而失败）。
+
+### 10.1 第三轮修复运行结果
+
+- `pytest tests/task_engine tests/agent -q` → 见 §10.2 回填。
+- `mypy app/services` → Success: no issues found in 64 source files。
+- 全套 `pytest tests/ -q` → 见 §10.2 回填。
+
+### 10.2 第三轮修复运行结果（回填）
+
+- `pytest tests/task_engine tests/agent -q` → **546 passed**（含真实 FFmpeg 媒体链路）。
+- `mypy app/services` → **Success: no issues found in 64 source files**。
+- 全套 `pytest tests/ -q` → **`2 failed, 2794 passed, 2 skipped`**（失败项仍为 Agent.md 既有基线故障：`test_preview_does_not_publish`、FTS rebuild 契约；无新增故障）。

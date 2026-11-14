@@ -443,9 +443,12 @@ def test_missing_media_keeps_results_complete(tmp_path):
     assert page.issues == ()
 
 
-def test_cumulative_64mib_limit_enforced_across_videos(tmp_path):
+def test_cumulative_64mib_limit_enforced_across_videos(
+    tmp_path, monkeypatch
+):
     """Individually legal snapshots that jointly exceed the 64 MiB per-job
-    cumulative limit stop loading before any oversized blob is read."""
+    cumulative limit stop loading before any oversized blob is read — the
+    rejected fifth blob must never enter Python memory."""
     harness = QueryHarness(tmp_path)
     conn = harness.conn
     export_root = harness.export_base / "adaptive_test"
@@ -532,6 +535,23 @@ def test_cumulative_64mib_limit_enforced_across_videos(tmp_path):
         )
     conn.commit()
 
+    # Observation: count blob loads through the reader's load seam.
+    import app.task_engine.result_reader as reader_mod
+
+    loaded = {"blobs": 0, "bytes": 0}
+    original_load = reader_mod._load_snapshot_blobs
+
+    def _counting_load(conn, stage_id, generation):
+        row = original_load(conn, stage_id, generation)
+        if row is not None:
+            loaded["blobs"] += 1
+            loaded["bytes"] += len(row["result_bytes"]) + len(
+                row["manifest_bytes"]
+            )
+        return row
+
+    monkeypatch.setattr(reader_mod, "_load_snapshot_blobs", _counting_load)
+
     page = harness.service().get_job_results("job-1", _authorized_access())
     # Four videos load (4 x ~14 MiB < 64 MiB); the fifth exceeds the
     # cumulative cap and is skipped WITHOUT loading its blobs.
@@ -542,6 +562,14 @@ def test_cumulative_64mib_limit_enforced_across_videos(tmp_path):
     assert skipped and skipped[0].get("video_id") == "video-2"
     assert page.results_complete is False
     assert page.job_status == "running"
+
+    # The rejected fifth blob must never have been loaded: exactly four
+    # seam loads, and the total observed bytes stay under the 64 MiB cap.
+    assert loaded["blobs"] == 4, (
+        f"expected 4 blob loads, got {loaded['blobs']}"
+    )
+    assert loaded["bytes"] <= 64 * 1024 * 1024
+    assert loaded["bytes"] < 5 * (14 * 1024 * 1024 + 1024)
 
 
 def test_media_stat_refusal_lists_issue(tmp_path, monkeypatch):
