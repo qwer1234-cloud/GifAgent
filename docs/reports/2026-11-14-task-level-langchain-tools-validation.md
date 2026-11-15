@@ -1,8 +1,8 @@
 # 任务级 LangChain 工具实施验收报告
 
 - 日期：2026-11-14
-- 实施计划：[任务级工具实施计划](../plans/2026-11-14-task-level-langchain-tools.md)
-- 设计：[任务级 LangChain 工具设计 v0.2](../specs/2026-11-14-task-level-langchain-tools-design.md)
+- 实施计划：[任务级工具实施计划](../superpowers/plans/2026-11-14-task-level-langchain-tools.md)
+- 设计：[任务级 LangChain 工具设计 v0.3](../superpowers/specs/2026-11-14-task-level-langchain-tools-design.md)
 - 状态：任务 1–7 已实施并逐任务提交；本文记录实际命令与结果，不作任何生产激活或 EXE 发布声明。
 
 ## 1. 交付概览
@@ -154,7 +154,7 @@ Review 顺带指出的测试缺陷（`test_optional_dependency.py` 顺序依赖�
 复审发现 2 个 P2 回归，均已修复并附专项回归测试：
 
 1. **[P2] 查询工具错误地强制要求提交上下文** — 上一轮把 `context.submission` 校验放进了公共边界 `_run_with_context`，导致合法的只读 `ToolContext(access, submission=None)` 无法使用两个查询工具。修复：校验移回 `start_collection` 的动作内（提交需要持久化请求键绑定；读取只需当前授权）。回归：`test_read_only_context_can_query_without_submission`（只读上下文查询 status/results 正常、未知 job 报 JOB_NOT_FOUND、start_collection 仍拒绝）。
-2. **[P2] 整个任务的 64 MiB 累计读取上限失效** — 上一轮重写时遗漏了 `running_total[0]`，只检查当前视频的 `result_size + manifest_size`。修复：恢复 `running_total[0] + combined > MAX_JOB_SNAPSHOT_BYTES` 检查（基于记录大小、在加载任何 BLOB 之前）；legacy 文件回退路径也补上 stat 前置的累计检查。回归：`test_cumulative_64mib_limit_enforced_across_videos`（5 份单份合规、累计约 73 MiB 的快照 → 前 4 份加载、第 5 份以 `RESULT_TOO_LARGE` 跳过且 total=4、results_complete=false）。
+2. **[P2] 整个任务的 64 MiB 累计读取上限失效** — 上一轮重写时遗漏了 `running_total[0]`，只检查当前视频的 `result_size + manifest_size`。修复：恢复 `running_total[0] + combined > MAX_JOB_SNAPSHOT_BYTES` 检查（当时仅恢复累计返回限制；真正加载前检查在第三轮修复完成）；legacy 文件回退路径也补上 stat 前置的累计检查。回归：`test_cumulative_64mib_limit_enforced_across_videos`（5 份单份合规、累计约 73 MiB 的快照 → 前 4 份加载、第 5 份以 `RESULT_TOO_LARGE` 跳过且 total=4、results_complete=false）。
 
 ### 9.1 第二轮修复运行结果
 
@@ -180,3 +180,12 @@ Review 顺带指出的测试缺陷（`test_optional_dependency.py` 顺序依赖�
 - `pytest tests/task_engine tests/agent -q` → **546 passed**（含真实 FFmpeg 媒体链路）。
 - `mypy app/services` → **Success: no issues found in 64 source files**。
 - 全套 `pytest tests/ -q` → **`2 failed, 2794 passed, 2 skipped`**（失败项仍为 Agent.md 既有基线故障：`test_preview_does_not_publish`、FTS rebuild 契约；无新增故障）。
+
+
+## 11. 文档收尾与复审关闭（2026-11-15）
+
+- 代码基线：714eb85e；设计更新为 v0.3，实施计划标记七个交付任务及三轮修复完成。原逐步实施内容归档，不将未记录的每一步 RED/GREEN 自动认定为已经验证。
+- 最近独立复审实际运行：task_tools、optional_dependency、execution_queries 三组共 28 passed / 1 warning。在 SQLite row_factory 层观察累计上限回归：实际加载 4 份 BLOB，共 58,723,875 字节，低于 67,108,864 字节；第五份未进入 Python 行对象。上一轮加载前限制问题关闭。
+- 本次仅更新文档并核对已安装 langchain-core=1.8.0；没有重跑全套、启动生产 Worker、执行生产迁移或替换 EXE。
+- 用户本次指定视频测试未执行，未生成该视频的 GIF，也未用合成视频替代后宣称该指定视频通过。此前非露骨合成媒体 + 受控 VLM/LLM 的验证记录继续有效，其结论范围不扩展。
+- 全套两项遗留失败仍未解决；真实模型质量、模型自主选工具、打包运行与生产迁移仍未验收。实现完成与生产发布验收分别记录。
