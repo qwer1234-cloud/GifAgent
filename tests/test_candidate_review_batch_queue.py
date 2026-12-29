@@ -154,6 +154,10 @@ def test_append_batch_directory_rejects_blank_or_missing_paths(monkeypatch, tmp_
     from app.ui import legacy_candidate_review as candidate_review
 
     appended = []
+    monkeypatch.setattr(candidate_review, "get_batch_status", lambda: {"running": False})
+    monkeypatch.setattr(candidate_review, "read_batch_log", lambda *_args: "")
+    monkeypatch.setattr(candidate_review, "load_queue", lambda: {"jobs": []})
+    monkeypatch.setattr(candidate_review, "load_queue_state", lambda: {"status": "idle", "jobs": {}})
     monkeypatch.setattr(candidate_review, "append_queue_job", lambda *_args: appended.append(True))
 
     blank_message, _ = candidate_review.append_batch_directory("   ")

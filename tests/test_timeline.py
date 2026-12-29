@@ -20,6 +20,7 @@ import pytest
 from app.services.timeline import (
     TimelineSpan,
     TimelineWindow,
+    candidate_timeline,
     load_timeline_window,
     potplayer_target,
 )
@@ -513,6 +514,36 @@ class TestPotplayerTarget:
         """The seek value should preserve precision."""
         target = potplayer_target("/v.mp4", 123.456789)
         assert "seek=123.456789" in target
+
+
+def test_search_timeline_uses_media_id_not_sha():
+    from contextlib import closing
+
+    with closing(_conn()) as conn:
+        _insert_media(conn, "video-id")
+        _insert_clip(conn, "scene", "video-id")
+        _insert_candidate(conn, "hit")
+        _insert_candidate(conn, "out-of-window", start_sec=10, end_sec=20)
+        window, path = candidate_timeline(conn, "hit", 0, 10)
+        assert path == "/videos/sample.mp4" and window.video_id == "video-id"
+        assert [s.span_id for s in window.scenes] == ["scene"]
+        assert [s.span_id for s in window.candidates] == ["hit"]
+        assert candidate_timeline(conn, "unknown", 0, 10) is None
+
+
+def test_timeline_of_folder_import_groups_by_both_path_and_hash():
+    from contextlib import closing
+
+    with closing(_conn()) as conn:
+        _insert_candidate(conn, "hit")
+        _insert_candidate(conn, "sibling", status="liked")
+        _insert_candidate(conn, "other-film", source_video_path="/videos/other.mp4")
+        _insert_candidate(conn, "other-folder", source_video_sha256="xyz")
+        window, path = candidate_timeline(conn, "hit", 0, 10, max_thumbnails=0)
+        assert path is None and not window.scenes
+        assert [s.span_id for s in window.candidates] == ["hit"]
+        assert [s.span_id for s in window.generated_gifs] == ["sibling"]
+        assert not any(s.thumbnail_path for s in window.candidates + window.generated_gifs)
 
 
 def test_timeline_svg_uses_responsive_viewbox():

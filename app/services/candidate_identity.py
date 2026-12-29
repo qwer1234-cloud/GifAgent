@@ -54,28 +54,35 @@ def clip_identity_keys(
     artifact_path: str | None,
     start_sec: float | None = None,
     end_sec: float | None = None,
+    *,
+    folder_cache: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Return lookup keys for one GIF, strongest last-writer does not matter.
 
     Keys, when available:
     - ``path:`` resolved absolute path
     - ``rel:`` path below ``adaptive_test`` (repo vs ``dist/GifAgentUI``)
-    - ``name:`` clip filename when it uses the ``@@@`` export pattern
-    - ``clip:`` parent folder + filename + rounded times
+    - ``name:`` source-scoped filename when it uses the ``@@@`` export pattern
+    - ``clip:`` full video folder + filename + rounded times
     """
     if not artifact_path:
         return ()
     path = Path(artifact_path)
     name = _norm(path.name)
-    parent = _norm(path.parent.name) if path.parent.name else ""
+    relative = export_relative_key(path)
+    # Equal stems/times in different recursive source branches are distinct.
+    # Relative export folders still match their repo/dist copies.
+    parent = (
+        _norm(str(Path(relative).parent))
+        if relative else _canonical_folder_key(path.parent, folder_cache)
+    )
     parsed_start, parsed_end = parse_clip_filename(path)
     start = round(float(start_sec if start_sec is not None else parsed_start), 3)
     end = round(float(end_sec if end_sec is not None else parsed_end), 3)
 
     keys: list[str] = [f"clip:{parent}/{name}@{start:.3f}-{end:.3f}"]
     if "@@@" in path.name:
-        keys.append(f"name:{name}")
-    relative = export_relative_key(path)
+        keys.append(f"name:{parent}/{name}")
     if relative:
         keys.append(f"rel:{relative}@{start:.3f}-{end:.3f}")
     normalized = _norm(os.path.normpath(str(path)))
@@ -115,8 +122,12 @@ def fetch_clip_identity_rows(conn: Any) -> list[Any]:
 def build_clip_identity_index(rows: Iterable[Any]) -> dict[str, Any]:
     """Map every identity key to the best row (rated/favorited beats candidate)."""
     best: dict[str, Any] = {}
+    folder_cache: dict[str, str] = {}
     for row in rows:
-        keys = clip_identity_keys(row["artifact_path"], row["start_sec"], row["end_sec"])
+        keys = clip_identity_keys(
+            row["artifact_path"], row["start_sec"], row["end_sec"],
+            folder_cache=folder_cache,
+        )
         for key in keys:
             previous = best.get(key)
             previous_status = None if previous is None else previous["status"]
@@ -195,6 +206,22 @@ def _is_export_tree(path: Path) -> bool:
     return any(part.casefold() in _EXPORT_MARKERS for part in Path(path).parts)
 
 
+def _compatible_export_hierarchy(left: Path, right: Path) -> bool:
+    """Keep legacy shallow-copy matching; honor explicit recursive parents."""
+    left_relative = export_relative_key(left)
+    right_relative = export_relative_key(right)
+    left_nested = left_relative is not None and len(Path(left_relative).parts) > 2
+    right_nested = right_relative is not None and len(Path(right_relative).parts) > 2
+    if not left_nested and not right_nested:
+        return True
+    if left_relative is None or right_relative is None:
+        return False
+    return bool(
+        left_nested and right_nested
+        and Path(left_relative).parent == Path(right_relative).parent
+    )
+
+
 def _looks_like_collection_name(name: str) -> bool:
     if not name or name.casefold() in _EXPORT_MARKERS:
         return False
@@ -268,7 +295,7 @@ class DuplicateReviewIndex:
         title = normalize_video_title(folder.name)
         rated = self.video_rated.get(title, {})
         for other_folder, status in rated.items():
-            if other_folder != folder_key:
+            if other_folder != folder_key and _compatible_export_hierarchy(folder, Path(other_folder)):
                 return status
         instance = collection_instance_for_video_folder(folder, self._folder_key_cache)
         if instance is None:
@@ -289,12 +316,17 @@ class DuplicateReviewIndex:
                         other_instance is not None
                         and other_instance[0] == collection_name
                         and other_instance[1] != instance_root
+                        and _compatible_export_hierarchy(folder, Path(other_folder))
                     ):
                         return status
         counts = self.collection_rated.get(collection_name, {})
         local = counts.get(instance_root, 0)
         elsewhere = max(
-            (count for root, count in counts.items() if root != instance_root),
+            (
+                count for root, count in counts.items()
+                if root != instance_root
+                and _compatible_export_hierarchy(folder, Path(root) / folder.name)
+            ),
             default=0,
         )
         if elsewhere > local:

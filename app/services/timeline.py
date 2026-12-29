@@ -206,7 +206,44 @@ def load_timeline_window(
             )
         )
 
-    # --- candidates & generated GIFs from candidate_gifs ---
+    return _with_candidates(
+        conn, video_id, sha256, start_sec, end_sec, thumbnail_budget, scenes,
+    )
+
+
+def candidate_timeline(
+    conn: sqlite3.Connection, candidate_id: str, start_sec: float, end_sec: float,
+    max_thumbnails: int = 60,
+) -> tuple[TimelineWindow, str | None] | None:
+    """Resolve a search hit to a media ID, or show only its own source group."""
+    source = conn.execute(
+        "SELECT source_video_sha256, source_video_path FROM candidate_gifs WHERE candidate_id=?",
+        (candidate_id,),
+    ).fetchone()
+    if source is None:
+        return None
+    sha, path = source
+    media = conn.execute(
+        "SELECT media_id, file_path FROM media WHERE media_type='video' AND sha256=?",
+        (sha,),
+    ).fetchall() if sha else []
+    if len(media) == 1:
+        return load_timeline_window(
+            conn, video_id=media[0]["media_id"], start_sec=start_sec, end_sec=end_sec,
+            max_thumbnails=max_thumbnails,
+        ), media[0]["file_path"]
+
+    # A folder import hashes the directory. Different films may share that hash.
+    return _with_candidates(
+        conn, f"candidate-{candidate_id}", sha, start_sec, end_sec, max_thumbnails, [],
+        source_path=path,
+    ), None
+
+
+def _with_candidates(
+    conn: sqlite3.Connection, video_id: str, sha256: str, start_sec: float, end_sec: float,
+    thumbnail_budget: int, scenes: list[TimelineSpan], *, source_path: str | None = None,
+) -> TimelineWindow:
     candidates: list[TimelineSpan] = []
     generated: list[TimelineSpan] = []
 
@@ -217,8 +254,9 @@ def load_timeline_window(
            FROM candidate_gifs
            WHERE source_video_sha256 = ?
              AND start_sec < ? AND end_sec > ?
+             AND (? IS NULL OR source_video_path = ?)
            ORDER BY start_sec ASC""",
-        (sha256, end_sec, start_sec),
+        (sha256, end_sec, start_sec, source_path, source_path),
     ).fetchall()
 
     for row in cand_rows:

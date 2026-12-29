@@ -6,10 +6,10 @@ import pytest
 from fastapi import HTTPException
 
 
-def _setup_conn() -> sqlite3.Connection:
+def _setup_conn(*, check_same_thread: bool = True) -> sqlite3.Connection:
     from app.services.preference_schema import apply_preference_schema
 
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(":memory:", check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     apply_preference_schema(conn)
     return conn
@@ -23,6 +23,8 @@ def _insert_candidate(
     artifact_path: str = "data/exports/full.gif",
     preview_path: str | None = "data/thumbs/preview.jpg",
     created_at: str = "2026-07-04T00:00:00+00:00",
+    start_sec: float = 0.0,
+    end_sec: float = 5.0,
 ) -> None:
     conn.execute(
         """INSERT INTO candidate_gifs
@@ -36,8 +38,8 @@ def _insert_candidate(
             f"rc-{candidate_id}",
             "video-sha",
             "/videos/sample.mp4",
-            0.0,
-            5.0,
+            start_sec,
+            end_sec,
             artifact_path,
             preview_path,
             status,
@@ -65,6 +67,43 @@ def test_list_candidates_is_paginated_and_filtered(monkeypatch):
     assert payload["has_more"] is True
     assert payload["status_counts"] == {"candidate": 2, "liked": 1}
     assert [c["candidate_id"] for c in payload["candidates"]] == ["cand-new"]
+
+
+def test_list_candidates_loads_entire_folder_over_100_in_time_order(monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.routers import candidates as candidates_router
+
+    conn = _setup_conn(check_same_thread=False)
+    folder = tmp_path / "video"
+    folder.mkdir()
+    for i in reversed(range(125)):
+        path = folder / f"clip-{i}.gif"
+        path.write_bytes(b"gif")
+        _insert_candidate(conn, f"cand-{i}", artifact_path=str(path),
+                          start_sec=i * 10, end_sec=i * 10 + 5)
+    rated = folder / "rated.gif"
+    rated.write_bytes(b"gif")
+    _insert_candidate(conn, "rated", status="liked", artifact_path=str(rated),
+                      start_sec=2000, end_sec=2005)
+    _insert_candidate(conn, "other-folder")
+    monkeypatch.setattr(candidates_router, "get_connection", lambda: conn)
+
+    app = FastAPI()
+    app.include_router(candidates_router.router)
+    with TestClient(app) as client:
+        response = client.get("/api/candidates", params={"limit": 0, "folder": str(folder)})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total"] == 125
+    assert payload["has_more"] is False
+    assert payload["offset"] == 0
+    assert [c["candidate_id"] for c in payload["candidates"]] == [f"cand-{i}" for i in range(125)]
+
+    monkeypatch.setattr(candidates_router, "get_connection", lambda: pytest.fail("invalid request reached DB"))
+    with TestClient(app) as client:
+        assert client.get("/api/candidates", params={"limit": 0}).status_code == 422
+        assert client.get("/api/candidates", params={"limit": 0, "folder": str(folder), "offset": 1}).status_code == 422
 
 
 def test_favorite_candidate_records_path_and_hides_it_from_unrated_list(monkeypatch, tmp_path):
@@ -355,7 +394,7 @@ def test_feedback_errors_when_candidate_path_changed_after_load(monkeypatch, tmp
     assert exc.value.detail["error"] == "candidate_path_changed"
 
 
-def test_list_candidates_folder_orders_by_file_mtime_descending(monkeypatch, tmp_path):
+def test_list_candidates_folder_orders_by_clip_time_ascending(monkeypatch, tmp_path):
     from app.routers import candidates as candidates_router
 
     folder = tmp_path / "JUR-639"
@@ -369,18 +408,22 @@ def test_list_candidates_folder_orders_by_file_mtime_descending(monkeypatch, tmp
     os.utime(newer_gif, ns=(base_ns, base_ns + 5_000_000_000))
 
     conn = _setup_conn()
-    # DB created_at order disagrees with the file mtime order.
+    # Both DB creation and file modification order disagree with clip time.
     _insert_candidate(
         conn,
         "cand-older-file",
         artifact_path=str(older_gif),
         created_at="2026-07-05T00:00:00+00:00",
+        start_sec=2.0,
+        end_sec=7.0,
     )
     _insert_candidate(
         conn,
         "cand-newer-file",
         artifact_path=str(newer_gif),
         created_at="2026-07-04T00:00:00+00:00",
+        start_sec=10.0,
+        end_sec=15.0,
     )
     monkeypatch.setattr(candidates_router, "get_connection", lambda: conn)
 
@@ -390,8 +433,8 @@ def test_list_candidates_folder_orders_by_file_mtime_descending(monkeypatch, tmp
 
     assert payload["total"] == 2
     assert [c["candidate_id"] for c in payload["candidates"]] == [
-        "cand-newer-file",
         "cand-older-file",
+        "cand-newer-file",
     ]
 
 
@@ -418,18 +461,24 @@ def test_list_candidates_folder_sorts_before_pagination_with_deterministic_ties(
         "cand-newer",
         artifact_path=str(newer_gif),
         created_at="2026-07-03T00:00:00+00:00",
+        start_sec=1.0,
+        end_sec=6.0,
     )
     _insert_candidate(
         conn,
         "cand-b",
         artifact_path=str(gif_b),
         created_at="2026-07-05T00:00:00+00:00",
+        start_sec=10.0,
+        end_sec=15.0,
     )
     _insert_candidate(
         conn,
         "cand-a",
         artifact_path=str(gif_a),
         created_at="2026-07-04T00:00:00+00:00",
+        start_sec=10.0,
+        end_sec=15.0,
     )
     monkeypatch.setattr(candidates_router, "get_connection", lambda: conn)
 
@@ -446,7 +495,7 @@ def test_list_candidates_folder_sorts_before_pagination_with_deterministic_ties(
     assert [c["candidate_id"] for c in page1["candidates"]] == ["cand-b"]
 
 
-def test_list_candidates_folder_tie_breaks_equal_mtimes_by_candidate_id(
+def test_list_candidates_folder_deduplicates_equal_clip_identities(
     monkeypatch, tmp_path
 ):
     from app.routers import candidates as candidates_router
@@ -482,7 +531,7 @@ def test_list_candidates_folder_tie_breaks_equal_mtimes_by_candidate_id(
     assert [c["candidate_id"] for c in payload["candidates"]] == ["cand-a"]
 
 
-def test_list_candidates_folder_materialized_gifs_use_actual_mtimes(
+def test_list_candidates_folder_materialized_gifs_use_parsed_clip_times(
     monkeypatch, tmp_path
 ):
     from app.routers import candidates as candidates_router
@@ -494,8 +543,8 @@ def test_list_candidates_folder_materialized_gifs_use_actual_mtimes(
     tracked_gif.write_bytes(b"gif")
     untracked_gif.write_bytes(b"gif")
     base_ns = 1_700_000_000_000_000_000
-    os.utime(tracked_gif, ns=(base_ns, base_ns))
-    os.utime(untracked_gif, ns=(base_ns, base_ns + 20_000_000_000))
+    os.utime(tracked_gif, ns=(base_ns, base_ns + 20_000_000_000))
+    os.utime(untracked_gif, ns=(base_ns, base_ns))
 
     conn = _setup_conn()
     _insert_candidate(
@@ -504,6 +553,8 @@ def test_list_candidates_folder_materialized_gifs_use_actual_mtimes(
         artifact_path=str(tracked_gif),
         preview_path=str(tracked_gif),
         created_at="2026-07-05T00:00:00+00:00",
+        start_sec=20.0,
+        end_sec=25.0,
     )
     monkeypatch.setattr(candidates_router, "get_connection", lambda: conn)
 
@@ -794,6 +845,32 @@ def test_list_candidate_folders_hides_rereported_collection_videos(monkeypatch, 
     assert hidden["status_counts"].get("candidate", 0) == 0
 
 
+def test_list_candidate_folders_hides_missing_only_leftovers(monkeypatch, tmp_path):
+    from app.routers import candidates as candidates_router
+
+    root = tmp_path / "adaptive_test"
+    gone = root / "Gone Video"
+    gone.mkdir(parents=True)
+    missing_gif = gone / "Gone Video@@@001_1000ms-2000ms.gif"
+
+    conn = _setup_conn()
+    _insert_candidate(
+        conn,
+        "cand_missing",
+        status="candidate",
+        artifact_path=str(missing_gif),
+        preview_path=str(missing_gif),
+    )
+    monkeypatch.setattr(candidates_router, "get_connection", lambda: conn)
+
+    payload = candidates_router.list_candidate_folders(root=str(root), status="all")
+    folders = {folder["relative_folder"]: folder for folder in payload["folders"]}
+    assert folders["Gone Video"]["missing_count"] == 1
+    assert folders["Gone Video"]["count"] == 1
+    assert folders["Gone Video"]["status_counts"].get("candidate", 0) == 0
+    assert folders["Gone Video"]["missing_only"] is True
+
+
 def test_generic_parent_folder_does_not_hide_unrelated_videos(monkeypatch, tmp_path):
     from app.routers import candidates as candidates_router
 
@@ -861,7 +938,8 @@ def test_list_candidates_keeps_unrated_gifs_when_export_root_is_a_junction(monke
     completed = subprocess.run(
         ["cmd", "/c", "mklink", "/J", str(alias_exports), str(tmp_path / "data" / "exports")],
         capture_output=True,
-        text=True,
+        encoding="oem",
+        errors="replace",
     )
     if completed.returncode != 0:
         pytest.skip(completed.stderr.strip() or completed.stdout.strip() or "junction failed")

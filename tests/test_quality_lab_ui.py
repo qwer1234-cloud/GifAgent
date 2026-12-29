@@ -13,9 +13,11 @@ class TestLabTabBuilds:
 
     def test_build_lab_tab_returns_components(self):
         """``build_lab_tab`` returns a dict of components."""
-        pytest.importorskip("gradio")
+        gr = pytest.importorskip("gradio")
         from app.ui.tabs.lab import build_lab_tab
-        assert callable(build_lab_tab)
+        with gr.Blocks():
+            elements = build_lab_tab()
+        assert isinstance(elements["runs_table"], gr.Dataframe)
 
     def test_module_imports_cleanly(self):
         """The lab module imports without errors."""
@@ -27,35 +29,28 @@ class TestLabTabBuilds:
 class TestLabPromotionUI:
     """Promotion UI elements require explicit confirmation."""
 
-    def test_promote_requires_confirmation(self):
-        """The promote function rejects empty or mismatched confirmation."""
-        from app.ui.tabs.lab import build_lab_tab
-        # Verify the function exists and is callable
-        assert callable(build_lab_tab)
-        # The promotion logic in the tab requires both config_id and
-        # confirmation to be non-empty strings — this is enforced by
-        # the _do_promote closure.
+    @pytest.mark.parametrize("config_id, confirmation", [("", "test"), ("test", ""), ("a", "b")])
+    def test_promote_requires_confirmation(self, monkeypatch, config_id, confirmation):
+        from app.ui.tabs import lab
+        monkeypatch.setattr(lab, "_api_post", lambda *a, **kw: pytest.fail("unconfirmed promotion"))
+        assert lab._do_promote(config_id, confirmation).startswith("Error:")
 
-    def test_promote_validation_logic(self):
-        """Unit-test the validation inside the tab's _do_promote logic."""
-        # Simulate what _do_promote does internally
-        def _do_promote(config_id: str, confirmation: str) -> str | None:
-            if not config_id or not config_id.strip():
-                return "Error: Config ID is required"
-            if not confirmation or not confirmation.strip():
-                return "Error: Confirmation is required"
-            if confirmation.strip() != config_id.strip():
-                return "Error: Confirmation string does not match"
-            return None  # would proceed to API call
+    def test_matching_confirmation_reaches_the_server_gate(self, monkeypatch):
+        from app.ui.tabs import lab
+        requests = []
 
-        # Missing config_id
-        assert _do_promote("", "test") is not None
-        # Missing confirmation
-        assert _do_promote("test", "") is not None
-        # Mismatch
-        assert _do_promote("cfg_a", "cfg_b") is not None
-        # Match
-        assert _do_promote("cfg_test", "cfg_test") is None
+        def post(path, json_data):
+            requests.append((path, json_data))
+            return {"error": "qualification failed"}
+
+        monkeypatch.setattr(lab, "_api_post", post)
+        assert lab._do_promote(" abc ", "abc") == "Error: qualification failed"
+        assert requests == [("/api/quality/champions/abc/promote", {"confirmation": "abc"})]
+
+    def test_unavailable_api_does_not_mean_no_champion(self, monkeypatch):
+        from app.ui.tabs import lab
+        monkeypatch.setattr(lab, "_api_get", lambda path: {"error": "connection failed"})
+        assert lab._refresh_champion() == {"error": "connection failed"}
 
 
 class TestLabAPIWiring:

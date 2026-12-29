@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import os
 from pathlib import Path
 
 import gradio as gr
@@ -107,3 +108,53 @@ def test_preview_still_loads_when_hard_links_are_unavailable(tmp_path, monkeypat
     item = {"candidate_id": "cand-one", "artifact_path": str(artifact)}
 
     assert _serve_previews([review.selection_values(item)[2]]) == [expected]
+
+
+def _replace_same_size_mtime(artifact: Path) -> bytes:
+    previous = artifact.stat()
+    replacement = artifact.with_name("replacement.gif")
+    raw = _write_gif(replacement, "green")
+    assert len(raw) == previous.st_size
+    os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    replacement.replace(artifact)
+    return raw
+
+
+def test_preview_alias_tracks_equal_metadata_replacement_and_recovers_corruption(tmp_path, monkeypatch):
+    from app.ui.preview_paths import preview_path
+
+    monkeypatch.chdir(tmp_path)
+    artifact = tmp_path / "test#1.gif"
+    original = _write_gif(artifact)
+    a = Path(preview_path(str(artifact)))
+    assert a.read_bytes() == original
+    new = _replace_same_size_mtime(artifact)
+    b = Path(preview_path(str(artifact)))
+    assert b != a and b.read_bytes() == new
+    assert not b.samefile(artifact)
+    b.write_bytes(original)
+    assert artifact.read_bytes() == new
+    assert Path(preview_path(str(artifact))).read_bytes() == new
+    assert not list(b.parent.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("name", ["app.ui.tabs.review", "app.ui.legacy_candidate_review"])
+def test_thumbnail_tracks_file_identity_and_uses_only_cache_paths(tmp_path, monkeypatch, name):
+    module = importlib.import_module(name)
+    monkeypatch.chdir(tmp_path)
+    artifact = tmp_path / "sample.gif"
+    _write_gif(artifact)
+    first = Path(module._ensure_candidate_thumbnail("same-candidate", str(artifact)))
+    before = first.stat().st_mtime_ns
+    assert Path(module._ensure_candidate_thumbnail("same-candidate", str(artifact))) == first
+    assert first.stat().st_mtime_ns == before
+    original = first.read_bytes()
+    _replace_same_size_mtime(artifact)
+    other = Path(module._ensure_candidate_thumbnail("same-candidate", str(artifact)))
+    assert other.read_bytes() != original
+    with Image.open(other) as image:
+        red, green, _ = image.getpixel((0, 0))
+        assert green > red
+    nested = Path(module._ensure_candidate_thumbnail("folder/clip", str(artifact)))
+    assert nested.resolve().parent == Path(module.THUMB_DIR).resolve()
+    assert not list(other.parent.glob("*.tmp"))

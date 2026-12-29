@@ -11,8 +11,6 @@ import json
 import os
 
 import gradio as gr
-import httpx
-import yaml
 
 from app.services.action_config import freeze_action_config
 from app.services.score_prompt import (
@@ -21,9 +19,10 @@ from app.services.score_prompt import (
     normalize_score_prompt_mode,
     normalize_score_schema_mode,
 )
+from app.ui.api_client import API_BASE
+from app.ui.settings_io import check_saved_llm, read_settings, render_settings, write_settings
 
-API_BASE = "http://127.0.0.1:8000"
-CONFIG_FILE = "configs/models.yaml"
+CONFIG_FILE = os.environ.get("GIFAGENT_CONFIG", "configs/models.yaml")
 
 # ---------------------------------------------------------------------------
 # Config field metadata
@@ -252,9 +251,8 @@ def _persist_portable_ollama_urls(cfg: dict, *, vlm_base_url: str) -> None:
 def load_config():
     """Load configs/models.yaml, return field tuples + raw YAML."""
     try:
-        with open(CONFIG_FILE, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-    except Exception as e:
+        cfg = read_settings(CONFIG_FILE)
+    except (OSError, ValueError) as e:
         return (
             [str(e)] * 7,
             [str(e)] * 2,
@@ -263,10 +261,10 @@ def load_config():
             "",
         )
 
-    llm = cfg.get("llm", {}) or {}
-    vlm = cfg.get("vlm", {}) or {}
-    adaptive = cfg.get("adaptive", {}) or {}
-    pm = cfg.get("preference_memory", {}) or {}
+    llm = cfg.get("llm") or {}
+    vlm = cfg.get("vlm") or {}
+    adaptive = cfg.get("adaptive") or {}
+    pm = cfg.get("preference_memory") or {}
 
     llm_fields = [
         llm.get("provider", ""),
@@ -312,7 +310,7 @@ def load_config():
         str(pm.get("base_score_weight", 0.50)),
         str(pm.get("preference_score_weight", 0.50)),
     ]
-    raw_text = yaml.dump(cfg, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    raw_text = render_settings(cfg)
     return llm_fields, vlm_fields, adaptive_fields, pm_fields, raw_text
 
 
@@ -333,17 +331,10 @@ def save_config(
 ):
     """Save edited fields back to configs/models.yaml, preserving other sections."""
     try:
-        with open(CONFIG_FILE, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-    except Exception:
-        cfg = {}
-    original_raw = yaml.dump(
-        cfg,
-        default_flow_style=False,
-        allow_unicode=True,
-        sort_keys=False,
-    )
-
+        cfg = read_settings(CONFIG_FILE, allow_missing=True)
+    except (OSError, ValueError) as exc:
+        return f"配置错误：{exc}", raw_text
+    original_raw = render_settings(cfg)
     try:
         cfg.setdefault("llm", {})
         cfg["llm"]["provider"] = llm_provider
@@ -413,30 +404,11 @@ def save_config(
     except (TypeError, ValueError) as exc:
         return f"配置错误：{exc}", original_raw
 
-    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-
-    new_raw = yaml.dump(cfg, default_flow_style=False, allow_unicode=True, sort_keys=False)
-    return "Saved to " + CONFIG_FILE, new_raw
+    return write_settings(CONFIG_FILE, cfg, original_raw)
 
 
 def test_llm_connection():
-    """Quick ping to the configured LLM to verify connectivity."""
-    try:
-        resp = httpx.post(f"{API_BASE}/api/status", timeout=5)
-        if resp.status_code != 200:
-            return f"API server not running (status {resp.status_code})"
-    except Exception:
-        return "API server not running at " + API_BASE
-
-    try:
-        from app.services.llm_client import generate_llm_text, get_llm_settings
-        s = get_llm_settings()
-        out = generate_llm_text("Reply OK", max_tokens=16, timeout=30)
-        return f"OK - provider={s.provider}, model={s.model}, response={out[:50]!r}"
-    except Exception as e:
-        return f"FAIL - {type(e).__name__}: {e}"
+    return check_saved_llm(API_BASE, CONFIG_FILE)
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +416,7 @@ def test_llm_connection():
 # ---------------------------------------------------------------------------
 
 
-def build_settings_tab(context) -> None:
+def build_settings_tab(context, *, app: gr.Blocks | None = None) -> None:
     """Build the Settings tab — configuration editor for models.yaml.
 
     Parameters
@@ -462,7 +434,7 @@ def build_settings_tab(context) -> None:
             with gr.Accordion("LLM", open=True):
                 gr.Markdown("### LLM (text synthesis)")
                 llm_provider = config_textbox("llm.provider", value="")
-                llm_model = config_textbox("llm.model", value="")
+                llm_model = config_textbox("llm.model", value="", elem_id="config-llm-model")
                 llm_api_key_env = config_textbox("llm.api_key_env", value="")
                 llm_base_url = config_textbox("llm.base_url", value="")
                 with gr.Row(elem_classes=["ga-settings-row"]):
@@ -472,6 +444,7 @@ def build_settings_tab(context) -> None:
                         llm_max_tokens = config_textbox("llm.max_tokens", value="")
                     with gr.Column(min_width=160):
                         llm_timeout = config_textbox("llm.timeout_s", value="")
+                gr.Markdown("测试连接使用已保存的配置，会向模型发送一次简短请求。")
                 test_llm_btn = gr.Button("Test LLM Connection")
                 test_llm_output = gr.Textbox(label="LLM Test", interactive=False)
 
@@ -546,11 +519,13 @@ def build_settings_tab(context) -> None:
     with gr.Row():
         save_btn = gr.Button("Save Config", variant="primary")
         reload_btn = gr.Button("Reload from File")
-    config_status = gr.Textbox(label="Status", interactive=False)
+    config_status = gr.Textbox(label="Status", interactive=False, elem_id="config-status")
     raw_yaml = gr.Textbox(label="Raw YAML (read-only preview)", lines=15, interactive=False)
 
     def _reload():
         llm_f, vlm_f, ad_f, pm_f, raw = load_config()
+        if not raw:
+            return [*(gr.skip() for _ in all_inputs), f"配置错误：{llm_f[0]}"]
         return [*llm_f, *vlm_f, *ad_f, *pm_f, raw, "Loaded from " + CONFIG_FILE]
 
     all_inputs = [
@@ -562,7 +537,7 @@ def build_settings_tab(context) -> None:
         ad_max_duration, ad_single_frame_max_duration_s,
         ad_transition_guard_enabled, ad_transition_min_duration_s,
         ad_transition_boundary_margin_s, ad_action_guard_enabled,
-        ad_action_vlm_verify_enabled,         ad_vlm_temperature, ad_output_ratio,
+        ad_action_vlm_verify_enabled, ad_vlm_temperature, ad_output_ratio,
         ad_max_output, ad_gif_fps, ad_score_prompt_mode,
         ad_frame_extract_workers, ad_score_schema_mode,
         ad_vlm_score_workers,
@@ -570,4 +545,6 @@ def build_settings_tab(context) -> None:
     ]
     save_btn.click(fn=save_config, inputs=all_inputs, outputs=[config_status, raw_yaml])
     reload_btn.click(fn=_reload, outputs=all_inputs + [config_status])
+    if app is not None:
+        app.load(fn=_reload, outputs=all_inputs + [config_status])
     test_llm_btn.click(fn=test_llm_connection, outputs=[test_llm_output])

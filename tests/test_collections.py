@@ -165,6 +165,96 @@ def _read_pbf(path: Path) -> list[dict]:
 # ===================================================================
 
 
+def test_freeze_during_search_prevents_in_flight_refresh_from_publishing(tmp_path, monkeypatch):
+    from contextlib import closing
+    from app.services.collections import CollectionService, CollectionSpec
+    from app.services.library_search import LibrarySearchService
+    from app.services.workbench_schema import SearchPage, SearchQuery
+
+    file = tmp_path / "shared.db"
+    with closing(sqlite3.connect(file)) as first, closing(sqlite3.connect(file)) as second:
+        first.row_factory = second.row_factory = sqlite3.Row
+        search = LibrarySearchService(first)
+        client = CollectionService(first, search)
+        other = CollectionService(second, LibrarySearchService(second))
+        cid = client.create(CollectionSpec(name="shared", query=SearchQuery(), target_count=5)).collection_id
+
+        def raced(*args, **kwargs):
+            assert other.freeze(cid).version == 0
+            return SearchPage(items=[], total=0, limit=24, offset=0)
+
+        monkeypatch.setattr(search, "search", raced)
+        with pytest.raises(ValueError, match="frozen"):
+            client.refresh(cid)
+        assert not first.in_transaction
+        assert tuple(first.execute("SELECT current_version, frozen FROM collections").fetchone()) == (0, 1)
+        assert first.execute("SELECT COUNT(*) FROM collection_versions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("isolation", [None, "DEFERRED"])
+def test_failed_collection_items_leave_no_partial_version(isolation):
+    from contextlib import closing
+    from app.services.collections import CollectionService, CollectionSpec
+    from app.services.library_search import LibrarySearchService
+    from app.services.workbench_schema import SearchQuery
+
+    with closing(_conn()) as conn:
+        conn.isolation_level = isolation
+        svc = CollectionService(conn, LibrarySearchService(conn))
+        cid = svc.create(CollectionSpec(name="atomic", query=SearchQuery(), target_count=5)).collection_id
+        with pytest.raises(sqlite3.IntegrityError):
+            svc._save_version(cid, ("duplicate", "duplicate"), {}, 0)
+        assert not conn.in_transaction
+        assert conn.execute("SELECT COUNT(*) FROM collection_versions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM collection_items").fetchone()[0] == 0
+        assert svc._save_version(cid, ("ok",), {}, 0).version == 1
+        with pytest.raises(ValueError, match="changed"):
+            svc._save_version(cid, ("stale",), {}, 0)
+        assert svc.freeze(cid).candidate_ids == ("ok",)
+
+
+def test_incremental_diversity_matches_full_recalculation_for_ties_and_missing_vectors():
+    from contextlib import closing
+    from dataclasses import replace
+    import random
+
+    from app.services.collections import CollectionService, _cosine_distance
+    from app.services.library_search import LibrarySearchService
+    from app.services.workbench_reads import clip_vectors
+
+    rng = random.Random(125)
+    with closing(_conn()) as conn:
+        for i in range(30):
+            _insert_candidate(conn, str(i))
+            if i % 3:
+                _insert_vector(conn, str(i))
+        vectors = dict(clip_vectors(conn, [str(i) for i in range(30)]))
+        assert len(vectors) == 20
+        search = LibrarySearchService(conn)
+        service = CollectionService(conn, search)
+        items = search.search(SearchQuery(), limit=30).items
+
+        for weight in (0, 0.25, 0.5, 1):
+            for size in (1, 5, 14):
+                pool = [replace(item, score=rng.choice((None, 0.0, 0.5, 1.0)))
+                        for item in rng.sample(items, len(items))]
+                remaining = sorted(
+                    [(item.candidate_id, item.score or 0.0) for item in pool], key=lambda pair: -pair[1],
+                )
+                expected = [remaining.pop(0)]
+                while len(expected) < size:
+                    def objective(pair):
+                        cid, score = pair
+                        distances = [_cosine_distance(vectors[cid], vectors[other])
+                                     for other, _ in expected if cid in vectors and other in vectors]
+                        return (1 - weight) * score + weight * min(distances, default=0.0)
+
+                    best = max(remaining, key=objective)
+                    remaining.remove(best)
+                    expected.append(best)
+                assert service._farthest_first_select(pool, size, weight) == expected
+
+
 class TestCollectionCreate:
     """Creating a collection stores its spec and returns a Collection."""
 

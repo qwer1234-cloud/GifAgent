@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import hashlib
-import json as std_json
 import logging
 import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-import numpy as np
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from app.db import get_connection
@@ -25,21 +24,31 @@ from app.services.candidate_identity import (
     inherited_status,
     primary_identity_key,
 )
-from app.services.preference_events import PreferenceEventService
-from app.services.favorites import FavoriteService
+from app.services.preference_events import (
+    PairwiseConflict, PreferenceEventService, ReviewConflict, UndoneEventConflict,
+)
+from app.services.favorites import FavoriteConflict, FavoriteService
 from app.services.gif_naming import parse_clip_filename
+from app.services.active_review import (
+    ReviewItemUnavailable, explain_candidate, select_review_queue,
+)
 
 
 router = APIRouter(prefix="/api/candidates", tags=["candidates"])
 
 _LIST_STATUS_PATTERN = r"^(all|candidate|favorited|liked|disliked|neutral|promoted|rejected|archived)$"
-_GIF_SUFFIX = ".gif"
+_CLIP_SUFFIXES = {".gif", ".webp"}
 
 
 class FeedbackRequest(BaseModel):
     rating: str = Field(..., pattern=r"^(like|neutral|dislike|quality_reject|skip)$")
     note: str | None = None
     expected_artifact_path: str | None = None
+    idempotency_key: str | None = Field(None, min_length=1, max_length=128)
+
+
+class UndoRequest(BaseModel):
+    idempotency_key: str | None = Field(None, min_length=1, max_length=128)
 
 
 def _resolve_user_folder(folder: str) -> Path:
@@ -52,12 +61,33 @@ def _resolve_user_folder(folder: str) -> Path:
     return path
 
 
-def _resolve_artifact_path(path_value: str | None) -> Path | None:
+def _resolve_artifact_path(
+    path_value: str | None, *, parent_cache: dict[Path, Path] | None = None,
+) -> Path | None:
     if not path_value:
         return None
     path = Path(path_value)
     if not path.is_absolute():
         path = Path.cwd() / path
+    if parent_cache is not None:
+        # Resolve shared parent directories once per scan, but retain full
+        # resolution for leaf symlinks/reparse points (including broken links).
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            info = None
+        except OSError:
+            return path.resolve(strict=False)
+        if info is not None and (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        ):
+            return path.resolve(strict=False)
+        parent = path.parent
+        if parent not in parent_cache:
+            parent_cache[parent] = parent.resolve(strict=False)
+        return parent_cache[parent] / path.name
     return path.resolve(strict=False)
 
 
@@ -78,14 +108,14 @@ def _path_display(path: Path) -> str:
 
 def _iter_gif_files(folder: Path, *, recursive: bool) -> list[Path]:
     if recursive:
-        candidates = folder.rglob(f"*{_GIF_SUFFIX}")
+        candidates = folder.rglob("*")
     else:
         candidates = folder.iterdir()
     return sorted(
         (
             path.resolve(strict=False)
             for path in candidates
-            if path.is_file() and path.suffix.lower() == _GIF_SUFFIX
+            if path.suffix.lower() in _CLIP_SUFFIXES and path.is_file()
         ),
         key=lambda p: str(p).lower(),
     )
@@ -143,6 +173,23 @@ def _apply_shadow_folder_counts(folders: dict[Path, dict], duplicates: Duplicate
             info["status_counts"][shadow] = info["status_counts"].get(shadow, 0) + candidate_count
         info["unmaterialized_count"] = 0
         info["duplicate_of_rated"] = True
+
+
+def _hide_missing_only_candidate_folders(folders: dict[Path, dict]) -> None:
+    """Drop leftover candidate counts when every GIF in the folder is gone.
+
+    Qualification undo restores those rows to ``candidate`` so they do not
+    block profile builds, but Folder to Review should not reload scored
+    videos as a gallery of missing files.
+    """
+    for info in folders.values():
+        if info.get("unmaterialized_count"):
+            continue
+        missing = info.get("missing_count") or 0
+        if missing <= 0 or missing < info.get("count", 0):
+            continue
+        info["status_counts"].pop("candidate", None)
+        info["missing_only"] = True
 
 
 def _row_status_payload(row, status: str, artifact_path: Path | None = None) -> dict:
@@ -356,19 +403,30 @@ def list_candidate_folders(
 
     folders: dict[Path, dict] = {}
     known_artifact_paths: set[Path] = set()
+    # A scan used to resolve each DB path three times. On Windows, especially
+    # for missing exports, resolve walks the filesystem and dominates latency.
+    # Keep this request-local so later scans observe moves and junction changes.
+    resolved_paths: dict[str | None, Path | None] = {}
+    resolved_parents: dict[Path, Path] = {}
     counted: set[tuple[Path, str]] = set()
     known_rows = (
         rows if status == "all"
         else _candidate_rows(conn, status="all", folder=root_path)
     )
     for known_row in known_rows:
-        artifact_path = _resolve_artifact_path(known_row["artifact_path"])
+        path_value = known_row["artifact_path"]
+        if path_value not in resolved_paths:
+            resolved_paths[path_value] = _resolve_artifact_path(
+                path_value, parent_cache=resolved_parents,
+            )
+        artifact_path = resolved_paths[path_value]
         if artifact_path is not None:
             known_artifact_paths.add(artifact_path)
     for row in rows:
-        folder = _folder_for_row(row, root_path)
-        if folder is None:
+        artifact_path = resolved_paths[row["artifact_path"]]
+        if artifact_path is None or not _is_relative_to(artifact_path.parent, root_path):
             continue
+        folder = artifact_path.parent
         ident = primary_identity_key(row["artifact_path"], row["start_sec"], row["end_sec"])
         counted_key = (folder, ident)
         if counted_key in counted:
@@ -381,7 +439,6 @@ def list_candidate_folders(
             end_sec=row["end_sec"],
             local_status=row["status"],
         )
-        artifact_path = _resolve_artifact_path(row["artifact_path"])
         _add_folder_count(
             folders,
             root_path,
@@ -419,6 +476,7 @@ def list_candidate_folders(
             )
 
     _apply_shadow_folder_counts(folders, duplicates)
+    _hide_missing_only_candidate_folders(folders)
 
     sorted_folders = sorted(
         folders.values(),
@@ -433,11 +491,16 @@ def list_candidate_folders(
 @router.get("")
 def list_candidates(
     status: str = Query("candidate", pattern=_LIST_STATUS_PATTERN),
-    limit: int = Query(24, ge=1, le=100),
+    limit: int = Query(24, ge=0, le=100),
     offset: int = Query(0, ge=0),
     folder: str | None = None,
 ):
-    """List candidate GIFs with server-side pagination and status filtering."""
+    """List filtered GIFs; limit=0 loads an entire selected folder."""
+    if limit == 0 and (not folder or offset != 0):
+        raise HTTPException(
+            status_code=422,
+            detail="Loading all candidates requires a folder and offset=0.",
+        )
     conn = get_connection()
 
     if folder:
@@ -452,7 +515,7 @@ def list_candidates(
             identity_index = build_clip_identity_index(identity_rows)
         duplicates = DuplicateReviewIndex(identity_rows)
         shadow_status = duplicates.shadow_status(folder_path)
-        rows: list[tuple[object, Path, int, str]] = []
+        rows: list[tuple[object, Path, str]] = []
         status_counts: dict[str, int] = {}
         moved_errors: list[dict] = []
         seen_identities: set[str] = set()
@@ -469,7 +532,7 @@ def list_candidates(
                 return
             seen_identities.add(ident)
             try:
-                stat_result = artifact_path.stat()
+                artifact_path.stat()
             except (OSError, ValueError):
                 moved_errors.append(
                     {
@@ -481,7 +544,7 @@ def list_candidates(
                 return
             status_counts[row_status] = status_counts.get(row_status, 0) + 1
             if status == "all" or row_status == status:
-                rows.append((row, artifact_path, stat_result.st_mtime_ns, row_status))
+                rows.append((row, artifact_path, row_status))
 
         for row in _candidate_rows(conn, status="all", folder=folder_path):
             row_folder = _folder_for_row(row, folder_path)
@@ -539,18 +602,18 @@ def list_candidates(
                 },
             )
 
-        # Newest modified GIF first; equal mtimes tie-break by
-        # case-insensitive artifact path, then candidate ID. Ordering is
-        # applied to the complete filtered set before pagination.
+        # Use numeric source-video times, including imported legacy names.
+        # Sort the full filtered set so page boundaries preserve time order.
         rows.sort(
             key=lambda item: (
-                -item[2],
+                float(item[0]["start_sec"] or 0),
+                float(item[0]["end_sec"] or 0),
                 os.path.normcase(str(item[1])).lower(),
                 item[0]["candidate_id"],
             )
         )
         total = len(rows)
-        page_rows = rows[offset : offset + limit]
+        page_rows = rows if limit == 0 else rows[offset : offset + limit]
         return {
             "total": total,
             "limit": limit,
@@ -559,7 +622,7 @@ def list_candidates(
             "status_counts": status_counts,
             "folder": str(folder_path),
             "candidates": [
-                _row_status_payload(item[0], item[3], item[1]) for item in page_rows
+                _row_status_payload(item[0], item[2], item[1]) for item in page_rows
             ],
         }
 
@@ -593,6 +656,7 @@ class FeedbackResponse(BaseModel):
 
 class FavoriteRequest(BaseModel):
     expected_artifact_path: str | None = None
+    idempotency_key: str | None = Field(None, min_length=1, max_length=128)
 
 
 class FavoriteResponse(BaseModel):
@@ -601,32 +665,20 @@ class FavoriteResponse(BaseModel):
     full_path: str
 
 
-@router.post("/{candidate_id}/feedback", response_model=FeedbackResponse)
-def submit_feedback(candidate_id: str, body: FeedbackRequest):
-    conn = get_connection()
-
-    # Verify candidate exists
-    row = conn.execute(
-        "SELECT candidate_id, source_video_sha256, artifact_path FROM candidate_gifs WHERE candidate_id=?",
-        (candidate_id,),
-    ).fetchone()
-
-    if row is None:
-        raise HTTPException(status_code=404, detail=f"Candidate {candidate_id} not found")
-
-    artifact_path = _resolve_artifact_path(row["artifact_path"])
-    if artifact_path is None or not artifact_path.exists():
+def _validate_feedback_artifact(stored_path: str | None, expected: str | None) -> str:
+    artifact_path = _resolve_artifact_path(stored_path)
+    if artifact_path is None or not artifact_path.is_file():
         raise HTTPException(
             status_code=409,
             detail={
                 "error": "candidate_path_changed_or_missing",
                 "message": "Candidate GIF location changed or the file is missing.",
-                "artifact_path": row["artifact_path"],
+                "artifact_path": stored_path,
             },
         )
 
-    if body.expected_artifact_path:
-        expected_path = _resolve_artifact_path(body.expected_artifact_path)
+    if expected:
+        expected_path = _resolve_artifact_path(expected)
         if expected_path != artifact_path:
             raise HTTPException(
                 status_code=409,
@@ -635,100 +687,76 @@ def submit_feedback(candidate_id: str, body: FeedbackRequest):
                     "message": "Candidate GIF path changed after it was loaded.",
                     "expected_artifact_path": _path_display(expected_path)
                     if expected_path
-                    else body.expected_artifact_path,
-                    "artifact_path": row["artifact_path"],
+                    else expected,
+                    "artifact_path": stored_path,
                 },
             )
+    return str(artifact_path)
 
-    service = PreferenceEventService(conn)
 
-    # Load scenario keys from the candidate row
-    import json
-    scenario_keys_json = conn.execute(
-        "SELECT scenario_keys_json FROM candidate_gifs WHERE candidate_id=?",
-        (candidate_id,),
-    ).fetchone()["scenario_keys_json"]
-    scenario_keys = json.loads(scenario_keys_json) if scenario_keys_json else []
-
-    event = service.record_feedback(
-        target_type="candidate_gif",
-        target_id=candidate_id,
-        rating=body.rating,  # type: ignore[arg-type]
-        source_video_sha256=row["source_video_sha256"],
-        scenario_keys=scenario_keys,
-        note=body.note,
+def _review_conflict(exc: ReviewConflict) -> HTTPException:
+    return HTTPException(
+        status_code=409, detail={"error": "idempotency_conflict", "message": str(exc)},
     )
 
-    # Re-read updated status
-    updated = conn.execute(
-        "SELECT status FROM candidate_gifs WHERE candidate_id=?",
-        (candidate_id,),
-    ).fetchone()
 
-    return FeedbackResponse(
-        event_id=event.event_id,
-        candidate_id=candidate_id,
-        rating=body.rating,
-        status=updated["status"],
-    )
+@router.post("/{candidate_id}/feedback", response_model=FeedbackResponse)
+def submit_feedback(
+    candidate_id: str, body: FeedbackRequest, response: Response = None,  # type: ignore[assignment]
+):
+    """Retry with the same optional key and payload to receive the original rating result."""
+    try:
+        result = PreferenceEventService(get_connection()).record_candidate_feedback(
+            candidate_id, body.rating,  # type: ignore[arg-type]
+            note=body.note, expected_artifact_path=body.expected_artifact_path,
+            validate_artifact=_validate_feedback_artifact, idempotency_key=body.idempotency_key,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ReviewConflict as exc:
+        raise _review_conflict(exc) from exc
+    if result.replayed and response is not None:
+        response.headers["Idempotency-Replayed"] = "true"
+    return FeedbackResponse.model_validate(result)
 
 
 @router.post("/{candidate_id}/favorite", response_model=FavoriteResponse)
-def favorite_candidate(candidate_id: str, body: FavoriteRequest):
-    conn = get_connection()
-    row = conn.execute(
-        "SELECT candidate_id, source_video_sha256, artifact_path, scenario_keys_json "
-        "FROM candidate_gifs WHERE candidate_id=?",
-        (candidate_id,),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail=f"Candidate {candidate_id} not found")
-
-    artifact_path = _resolve_artifact_path(row["artifact_path"])
-    if artifact_path is None or not artifact_path.exists():
+def favorite_candidate(
+    candidate_id: str, body: FavoriteRequest, response: Response = None,  # type: ignore[assignment]
+):
+    """Commit the favorite and its like together, or replay the original response."""
+    try:
+        result = FavoriteService(get_connection()).review(
+            candidate_id, expected_artifact_path=body.expected_artifact_path,
+            validate_artifact=_validate_feedback_artifact, idempotency_key=body.idempotency_key,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ReviewConflict as exc:
+        raise _review_conflict(exc) from exc
+    except FavoriteConflict as exc:
         raise HTTPException(
-            status_code=409,
-            detail={
-                "error": "candidate_path_changed_or_missing",
-                "message": "Candidate GIF location changed or the file is missing.",
-                "artifact_path": row["artifact_path"],
-            },
-        )
-    if body.expected_artifact_path:
-        expected_path = _resolve_artifact_path(body.expected_artifact_path)
-        if expected_path != artifact_path:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": "candidate_path_changed",
-                    "expected_artifact_path": _path_display(expected_path)
-                    if expected_path
-                    else body.expected_artifact_path,
-                    "artifact_path": row["artifact_path"],
-                },
-            )
-
-    result = FavoriteService(conn).favorite(candidate_id, str(artifact_path))
-    if result.get("created"):
-        import json
-
-        PreferenceEventService(conn).record_feedback(
-            target_type="candidate_gif",
-            target_id=candidate_id,
-            rating="like",
-            source_video_sha256=row["source_video_sha256"],
-            scenario_keys=json.loads(row["scenario_keys_json"] or "[]"),
-            note="favorite",
-            update_candidate_status=False,
-        )
-    return FavoriteResponse(**result)
+            status_code=409, detail={"error": "favorite_path_conflict", "message": str(exc)},
+        ) from exc
+    if result.replayed and response is not None:
+        response.headers["Idempotency-Replayed"] = "true"
+    return FavoriteResponse.model_validate(result)
 
 
 @router.post("/undo-last")
-def undo_last_action():
-    """Undo the newest active candidate review action."""
-    conn = get_connection()
-    return PreferenceEventService(conn).undo_last_candidate_action()
+def undo_last_action(
+    body: UndoRequest | None = None, response: Response = None,  # type: ignore[assignment]
+):
+    """Undo the newest active review once per supplied key, including an empty undo."""
+    try:
+        result = PreferenceEventService(get_connection()).undo_last_candidate_action(
+            idempotency_key=body.idempotency_key if body else None,
+        )
+    except ReviewConflict as exc:
+        raise _review_conflict(exc) from exc
+    if result.replayed and response is not None:
+        response.headers["Idempotency-Replayed"] = "true"
+    return dict(result)
 
 
 # ── Phase 3 Task 6: Active review queue, pairwise, correction, explanation ──
@@ -737,6 +765,7 @@ def undo_last_action():
 class PairwiseRequest(BaseModel):
     winner_id: str
     loser_id: str
+    idempotency_key: str | None = Field(None, min_length=1, max_length=128)
 
 
 class CorrectionRequest(BaseModel):
@@ -757,91 +786,7 @@ def get_review_queue(
     Each item exposes ``reason`` and ``reason_detail`` (Chinese) explaining
     why it was selected — exploit, uncertain, or explore.
     """
-    from app.services.review_queue import (
-        ReviewCandidate,
-        build_review_queue,
-    )
-
-    conn = get_connection()
-
-    # Fetch candidates with status 'candidate'
-    rows = conn.execute(
-        """SELECT candidate_id, source_video_sha256, base_rag_similarity,
-                  scenario_keys_json, artifact_path
-           FROM candidate_gifs WHERE status='candidate'"""
-    ).fetchall()
-
-    if not rows:
-        return {"queue": [], "total": 0, "limit": limit}
-
-    candidate_ids = [r["candidate_id"] for r in rows]
-    placeholders = ",".join(["?"] * len(candidate_ids))
-
-    # Fetch vectors
-    vector_rows = conn.execute(
-        f"""SELECT candidate_id, vector_blob
-             FROM candidate_vectors
-             WHERE candidate_id IN ({placeholders})
-               AND vector_type='clip'""",
-        candidate_ids,
-    ).fetchall()
-
-    vector_map: dict[str, np.ndarray] = {}
-    for vr in vector_rows:
-        vec = np.frombuffer(vr["vector_blob"], dtype=np.float32)
-        norm = np.linalg.norm(vec)
-        if norm > 0:
-            vec = vec / norm
-        vector_map[vr["candidate_id"]] = vec
-
-    # Resolve published profile for scoring.
-    current = conn.execute(
-        "SELECT profile_version FROM preference_profile_current WHERE slot='current'"
-    ).fetchone()
-
-    reranker = None
-    if current is not None:
-        from app.services.reranker import PreferenceReranker
-
-        reranker = PreferenceReranker(conn)
-
-    # Build ReviewCandidate objects.
-    review_candidates: list[ReviewCandidate] = []
-    for row in rows:
-        cid = row["candidate_id"]
-        vec = vector_map.get(cid)
-        if vec is None:
-            continue
-
-        preference_score = 0.5
-        calibrated_probability = 0.5
-
-        if reranker is not None:
-            scenario_keys = std_json.loads(
-                row["scenario_keys_json"] or "[]"
-            )
-            base_sim = row["base_rag_similarity"] or 0.5
-            result = reranker.score(
-                candidate_vector=vec,
-                base_rag_similarity=base_sim,
-                scenario_keys=scenario_keys,
-                profile_version=current["profile_version"],
-                enabled=True,
-            )
-            preference_score = result.get("final_score", 0.5)
-            # Clamp calibrated_probability away from boundaries.
-            calibrated_probability = max(0.01, min(0.99, preference_score))
-
-        review_candidates.append(ReviewCandidate(
-            candidate_id=cid,
-            source_video_sha256=row["source_video_sha256"],
-            preference_score=preference_score,
-            calibrated_probability=calibrated_probability,
-            vector=vec,
-            cluster_key=row["source_video_sha256"],
-        ))
-
-    queue = build_review_queue(review_candidates, limit=limit, seed=seed)
+    queue = select_review_queue(get_connection(), limit=limit, seed=seed)
 
     return {
         "queue": [
@@ -863,48 +808,21 @@ def pairwise(body: PairwiseRequest):
     """Record a pairwise comparison between two candidates.
 
     The winner receives a ``like`` event and the loser receives a ``dislike``
-    event, both annotated with the pairwise context.
+    event, both annotated with the pairwise context. Reuse the same optional
+    idempotency key only when retrying the same comparison.
     """
-    conn = get_connection()
-
-    winner_row = conn.execute(
-        "SELECT source_video_sha256, scenario_keys_json FROM candidate_gifs WHERE candidate_id=?",
-        (body.winner_id,),
-    ).fetchone()
-    if winner_row is None:
-        raise HTTPException(status_code=404, detail=f"Winner {body.winner_id} not found")
-
-    loser_row = conn.execute(
-        "SELECT source_video_sha256, scenario_keys_json FROM candidate_gifs WHERE candidate_id=?",
-        (body.loser_id,),
-    ).fetchone()
-    if loser_row is None:
-        raise HTTPException(status_code=404, detail=f"Loser {body.loser_id} not found")
-
-    service = PreferenceEventService(conn)
-
-    winner_event = service.record_feedback(
-        target_type="candidate_gif",
-        target_id=body.winner_id,
-        rating="like",
-        source_video_sha256=winner_row["source_video_sha256"],
-        scenario_keys=std_json.loads(winner_row["scenario_keys_json"] or "[]"),
-        note=f"pairwise:winner over {body.loser_id}",
-    )
-
-    loser_event = service.record_feedback(
-        target_type="candidate_gif",
-        target_id=body.loser_id,
-        rating="dislike",
-        source_video_sha256=loser_row["source_video_sha256"],
-        scenario_keys=std_json.loads(loser_row["scenario_keys_json"] or "[]"),
-        note=f"pairwise:loser to {body.winner_id}",
-    )
-
-    return {
-        "winner_event_id": winner_event.event_id,
-        "loser_event_id": loser_event.event_id,
-    }
+    service = PreferenceEventService(get_connection())
+    try:
+        winner, loser = service.record_pairwise(
+            body.winner_id, body.loser_id, idempotency_key=body.idempotency_key,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PairwiseConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"winner_event_id": winner, "loser_event_id": loser}
 
 
 @router.post("/events/{event_id}/correct")
@@ -934,6 +852,14 @@ def correct_event(event_id: str, body: CorrectionRequest):
             replacement=body.replacement_rating,  # type: ignore[arg-type]
             reason=body.reason,
         )
+    except UndoneEventConflict as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": "event_undone", "message": str(exc)},
+        ) from exc
+    except FavoriteConflict as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": "favorite_path_conflict", "message": str(exc)},
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -955,47 +881,7 @@ def get_explanation(candidate_id: str):
     Includes base quality, positive/negative similarity, nearest positive
     example IDs (five or fewer), and the active preference profile version.
     """
-    from app.services.ranking_explanations import compute_ranking_explanation
-
-    conn = get_connection()
-
-    row = conn.execute(
-        """SELECT candidate_id, base_rag_similarity, scenario_keys_json
-           FROM candidate_gifs WHERE candidate_id=?""",
-        (candidate_id,),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail=f"Candidate {candidate_id} not found")
-
-    # Fetch the candidate's vector.
-    vec_row = conn.execute(
-        """SELECT vector_blob FROM candidate_vectors
-           WHERE candidate_id=? AND vector_type='clip'
-           LIMIT 1""",
-        (candidate_id,),
-    ).fetchone()
-    if vec_row is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No vector found for candidate {candidate_id}",
-        )
-
-    candidate_vector = np.frombuffer(vec_row["vector_blob"], dtype=np.float32)
-    norm = np.linalg.norm(candidate_vector)
-    if norm > 0:
-        candidate_vector = candidate_vector / norm
-
-    base_sim = row["base_rag_similarity"] or 0.5
-    scenario_keys = std_json.loads(row["scenario_keys_json"] or "[]")
-
-    result = compute_ranking_explanation(
-        conn=conn,
-        candidate_id=candidate_id,
-        candidate_vector=candidate_vector,
-        base_rag_similarity=base_sim,
-        scenario_keys=scenario_keys,
-        profile_version=None,
-        enabled=True,
-    )
-
-    return result
+    try:
+        return explain_candidate(get_connection(), candidate_id)
+    except ReviewItemUnavailable as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

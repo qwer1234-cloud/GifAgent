@@ -6,9 +6,32 @@ from pathlib import Path
 
 import gradio as gr
 import httpx
-import yaml
-from PIL import Image
-from app.ui.preview_paths import preview_path as safe_preview_path
+
+from app.ui.api_client import API_BASE
+from app.ui.settings_io import check_saved_llm, read_settings, render_settings, write_settings
+from app.ui.batch_process import (
+    is_batch_command_line as is_batch_command_line,
+    read_process_command_line as _read_process_command_line,
+    summarize_checkpoint_status as summarize_checkpoint_status,
+)
+from app.ui.components.common import _format_api_error
+from app.ui.preview_paths import candidate_thumbnail, preview_path as safe_preview_path
+from app.ui.review_actions import (
+    REVIEW_SHORTCUTS_JS as REVIEW_SHORTCUTS_JS,
+    bind_folder_loader,
+    bind_gallery_selection,
+    bind_review_action,
+    post_review,
+    refresh_after_undo,
+    retain_previous_folder,
+    with_gallery_stamp,
+)
+from app.ui.review_display import (
+    _folder_label,
+    _safe_float,
+    next_reviewable_folder as next_reviewable_folder,
+    profile_publish_choices as profile_publish_choices,
+)
 
 from app.db import get_connection
 from app.services.batch_logging import read_batch_log
@@ -26,7 +49,6 @@ from app.services.batch_queue import (
 from app.services.candidate_vectors import backfill_candidate_vectors
 from app.services.embedding import compute_text_embedding, compute_text_embeddings_batch
 
-API_BASE = "http://127.0.0.1:8000"
 PID_FILE = "data/batch_pid.txt"
 CHECKPOINT_FILE = "data/batch_checkpoint.json"
 BATCH_QUEUE_FILE = "data/batch_queue.json"
@@ -36,10 +58,10 @@ BATCH_WORKER_LEASE_FILE = "data/batch_worker.lock"
 WORKER_CLEANUP_POLL_INTERVAL_SECONDS = 0.05
 WORKER_CLEANUP_POLL_ATTEMPTS = 60
 QUEUE_START_LOCK = threading.Lock()
-CONFIG_FILE = "configs/models.yaml"
-PAGE_SIZE = 12
+CONFIG_FILE = os.environ.get("GIFAGENT_CONFIG", "configs/models.yaml")
+PAGE_SIZE = 0  # Zero requests every matching GIF in the selected folder.
 THUMB_DIR = "data/thumbs/candidates"
-STATIC_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+STATIC_IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 DEFAULT_SAMPLE_ROOT = os.path.abspath(os.path.join("data", "exports", "adaptive_test"))
 
 
@@ -64,84 +86,9 @@ def _build_gradio_allowed_paths() -> list[str]:
 GRADIO_ALLOWED_PATHS = _build_gradio_allowed_paths()
 
 
-def summarize_checkpoint_status(cp: dict) -> dict:
-    run = cp.get("last_run")
-    if isinstance(run, dict):
-        completed = sum(
-            int(run.get(field, 0) or 0)
-            for field in (
-                "succeeded",
-                "dedup_skipped",
-                "skipped_reusable",
-                "skipped_limit",
-            )
-        )
-        failed = int(run.get("failed", 0) or 0)
-        processed = int(run.get("processed", 0) or 0)
-        planned = int(run.get("planned", 0) or 0)
-        return {
-            "completed": completed,
-            "failed": failed,
-            "total": max(planned, processed, completed + failed),
-            "current_video": run.get("current_video", "") or "",
-        }
-
-    completed = 0
-    for info in cp.get("completed", {}).values():
-        item_status = info.get("status") if isinstance(info, dict) else None
-        if item_status in {"ok", "dedup_skipped"}:
-            completed += 1
-    return {
-        "completed": completed,
-        "failed": 0,
-        "total": completed,
-        "current_video": "",
-    }
-
-
 # Process manager
-def is_batch_command_line(command_line: str | None) -> bool:
-    if not command_line:
-        return False
-    normalized = command_line.replace("\\", "/").lower()
-    return "test_video_batch.py" in normalized
-
-
 def get_process_command_line(pid: int) -> str | None:
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
-        return None
-
-    try:
-        if os.name == "nt":
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            result = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                creationflags=flags,
-            )
-        else:
-            result = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "args="],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-    except Exception:
-        return None
-
-    if result.returncode != 0:
-        return None
-    return result.stdout.strip() or None
+    return _read_process_command_line(pid, platform=os.name, process=subprocess)
 
 
 def is_batch_process(pid: int) -> bool:
@@ -198,7 +145,7 @@ def get_batch_status():
             status.update(summarize_checkpoint_status(cp))
             last_run = cp.get("last_run")
             if isinstance(last_run, dict):
-                status["current_folder"] = last_run.get("dir", "") or ""
+                status["current_folder"] = last_run.get("dir") or ""
         except Exception:
             pass
 
@@ -211,7 +158,7 @@ def get_batch_status():
         queue_worker_pid = queue_state.get("worker_pid") or queue_state.get("spawned_pid")
         status["queue_worker_pid"] = queue_worker_pid
         status["cleanup_pending"] = bool(queue_state.get("cleanup_pending"))
-        status["last_error"] = queue_state.get("last_error", "") or ""
+        status["last_error"] = queue_state.get("last_error") or ""
         worker_pid = queue_state.get("worker_pid")
         spawned_pid = queue_state.get("spawned_pid")
         if (
@@ -658,31 +605,8 @@ def append_batch_directory(
 
 
 # Candidate review functions
-def _safe_float(value, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def _ensure_candidate_thumbnail(candidate_id: str, artifact_path: str) -> str | None:
-    if not candidate_id or not artifact_path or not os.path.exists(artifact_path):
-        return None
-
-    thumb_path = os.path.join(THUMB_DIR, f"{candidate_id}.jpg")
-    if os.path.exists(thumb_path):
-        return thumb_path
-
-    try:
-        os.makedirs(THUMB_DIR, exist_ok=True)
-        with Image.open(artifact_path) as img:
-            img.seek(0)
-            frame = img.convert("RGB")
-            frame.thumbnail((360, 240), Image.Resampling.LANCZOS)
-            frame.save(thumb_path, "JPEG", quality=82, optimize=True)
-        return thumb_path
-    except Exception:
-        return None
+    return candidate_thumbnail(candidate_id, artifact_path, THUMB_DIR)
 
 
 def _candidate_display_path(candidate: dict) -> str:
@@ -700,34 +624,6 @@ def _candidate_display_path(candidate: dict) -> str:
     return thumb_path or safe_preview_path(
         candidate.get("display_path") or preview_path or artifact_path
     )
-
-
-def _format_api_error(resp: httpx.Response) -> str:
-    try:
-        detail = resp.json().get("detail", resp.text)
-        if isinstance(detail, dict):
-            message = detail.get("message") or detail.get("error") or str(detail)
-            count = detail.get("count")
-            suffix = f" ({count} item(s))" if count else ""
-            return f"{message}{suffix}"
-        return str(detail)
-    except Exception:
-        return resp.text or f"HTTP {resp.status_code}"
-
-
-def _folder_label(folder: dict) -> str:
-    relative = folder.get("relative_folder") or "."
-    depth = 0 if relative == "." else relative.count("/") + 1
-    indent = "  " * max(0, depth - 1)
-    missing = folder.get("missing_count") or 0
-    unmaterialized = folder.get("unmaterialized_count") or 0
-    details = []
-    if unmaterialized:
-        details.append(f"{unmaterialized} new")
-    if missing:
-        details.append(f"{missing} missing")
-    suffix = f", {', '.join(details)}" if details else ""
-    return f"{indent}{relative} ({folder.get('count', 0)}{suffix})"
 
 
 def load_folder_choices(root_dir: str):
@@ -749,8 +645,9 @@ def load_folder_choices(root_dir: str):
         # (status != "candidate"). Keep folders with at least one unrated.
         reviewable = [
             folder for folder in folders
-            if (folder.get("status_counts", {}).get("candidate", 0) > 0
-                or folder.get("unmaterialized_count", 0) > 0)
+            if not folder.get("missing_only")
+            and (folder.get("status_counts", {}).get("candidate", 0) > 0
+                 or folder.get("unmaterialized_count", 0) > 0)
         ]
         fully_rated = len(folders) - len(reviewable)
         choices = [(_folder_label(folder), folder["folder"]) for folder in reviewable]
@@ -787,7 +684,7 @@ def load_candidates(
             "status": filter_status or "candidate",
             "folder": folder,
         }
-        resp = httpx.get(f"{API_BASE}/api/candidates", params=params, timeout=10)
+        resp = httpx.get(f"{API_BASE}/api/candidates", params=params, timeout=60)
         if resp.status_code == 200:
             data = resp.json()
             return data.get("candidates", []), data
@@ -817,12 +714,14 @@ def load_candidate_page(
     if not folder:
         return [], "Choose a data folder to review.", gr.update(value=0, maximum=1), []
 
+    if page_size == 0:
+        page = 0
     candidates, meta = load_candidates(page, page_size, filter_status, folder)
     if meta.get("error"):
         return [], f"Error: {meta['error']}", gr.update(value=0, maximum=1), []
 
     total = int(meta.get("total", len(candidates)))
-    total_pages = max(1, (total + page_size - 1) // page_size)
+    total_pages = max(1, (total + page_size - 1) // page_size) if page_size else 1
     page = max(0, min(page, total_pages - 1))
 
     expected_offset = page * page_size
@@ -849,7 +748,8 @@ def load_candidate_page(
         page_items.append(candidate)
 
     folder_name = os.path.basename(folder.rstrip("\\/")) or folder
-    info = f"Folder: {folder_name} | Page {page + 1}/{total_pages} | {counts_str} | Showing: {total}"
+    page_label = f"Page {page + 1}/{total_pages} | " if page_size else ""
+    info = f"Folder: {folder_name} | {page_label}{counts_str} | Showing: {total}"
     slider_update = gr.update(value=page, maximum=max(1, total_pages - 1))
     return gallery, info, slider_update, page_items
 
@@ -885,88 +785,48 @@ def load_folder_page(folder: str | None, filter_status: str = "candidate"):
     return gallery, info, page_update, page_items, *select_first_candidate(page_items)
 
 
-def next_reviewable_folder(
-    previous_folders: list[dict],
-    refreshed_folders: list[dict],
-    current_folder: str | None,
-) -> str | None:
-    """Choose the next remaining folder in the loaded order, wrapping if needed."""
-    remaining = {folder.get("folder") for folder in refreshed_folders if folder.get("folder")}
-    if not remaining:
-        return None
-
-    previous_paths = [folder.get("folder") for folder in previous_folders if folder.get("folder")]
-    try:
-        current_index = previous_paths.index(current_folder)
-    except ValueError:
-        current_index = -1
-
-    ordered_paths = previous_paths[current_index + 1:] + previous_paths[:current_index + 1]
-    for path in ordered_paths:
-        if path in remaining and path != current_folder:
-            return path
-    for folder in refreshed_folders:
-        path = folder.get("folder")
-        if path in remaining and path != current_folder:
-            return path
-    return None
-
-
-def rate_candidate(candidate_id: str, rating: str, note: str = "", expected_artifact_path: str = ""):
+def rate_candidate(
+    candidate_id: str, rating: str, note: str = "", expected_artifact_path: str = "",
+    *, idempotency_key: str | None = None,
+):
     if not candidate_id or not candidate_id.strip():
         return "Error: No candidate selected"
-    try:
-        cid = candidate_id.strip()
-        payload = {"rating": rating, "note": note}
-        if expected_artifact_path:
-            payload["expected_artifact_path"] = expected_artifact_path
-        resp = httpx.post(
-            f"{API_BASE}/api/candidates/{cid}/feedback",
-            json=payload,
-            timeout=10,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            return f"Rated: {data['status']}"
-        return f"Error: {resp.status_code} - {_format_api_error(resp)}"
-    except Exception as e:
-        return f"Error: {e}"
+    payload = {"rating": rating, "note": note}
+    if expected_artifact_path:
+        payload["expected_artifact_path"] = expected_artifact_path
+    return post_review(
+        f"{API_BASE}/api/candidates/{candidate_id.strip()}/feedback",
+        payload, idempotency_key=idempotency_key,
+    )
 
 
-def favorite_candidate(candidate_id: str, expected_artifact_path: str = ""):
+def favorite_candidate(
+    candidate_id: str, expected_artifact_path: str = "", *, idempotency_key: str | None = None,
+):
     if not candidate_id or not candidate_id.strip():
         return "Error: No candidate selected"
-    try:
-        payload = {}
-        if expected_artifact_path:
-            payload["expected_artifact_path"] = expected_artifact_path
-        resp = httpx.post(
-            f"{API_BASE}/api/candidates/{candidate_id.strip()}/favorite",
-            json=payload,
-            timeout=10,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            return f"Rated: {data['status']}"
-        return f"Error: {resp.status_code} - {_format_api_error(resp)}"
-    except Exception as e:
-        return f"Error: {e}"
+    payload = {"expected_artifact_path": expected_artifact_path} if expected_artifact_path else {}
+    return post_review(
+        f"{API_BASE}/api/candidates/{candidate_id.strip()}/favorite",
+        payload, idempotency_key=idempotency_key,
+    )
 
 
-def undo_last_action():
-    try:
-        resp = httpx.post(f"{API_BASE}/api/candidates/undo-last", json={}, timeout=10)
-        if resp.status_code == 200:
-            return f"Undo: {resp.json().get('status', 'unknown')}"
-        return f"Error: {resp.status_code} - {_format_api_error(resp)}"
-    except Exception as e:
-        return f"Error: {e}"
+def undo_last_action(*, idempotency_key: str | None = None):
+    return post_review(
+        f"{API_BASE}/api/candidates/undo-last", {}, idempotency_key=idempotency_key, undo=True,
+    )
 
 
-def submit_review_action(candidate_id: str, action: str, note: str = "", expected_artifact_path: str = ""):
+def submit_review_action(
+    candidate_id: str, action: str, note: str = "", expected_artifact_path: str = "",
+    *, idempotency_key: str | None = None,
+):
+    # Older callbacks only accept positional arguments when there is no receipt.
+    kwargs = {} if idempotency_key is None else {"idempotency_key": idempotency_key}
     if action == "favorite":
-        return favorite_candidate(candidate_id, expected_artifact_path)
-    return rate_candidate(candidate_id, action, note, expected_artifact_path)
+        return favorite_candidate(candidate_id, expected_artifact_path, **kwargs)
+    return rate_candidate(candidate_id, action, note, expected_artifact_path, **kwargs)
 
 
 def rate_and_advance(
@@ -979,20 +839,25 @@ def rate_and_advance(
     folder: str | None,
     root_dir: str,
     previous_folders: list[dict],
+    *, idempotency_key: str | None = None,
 ):
     """Rate a GIF, select the next item, and advance folders when necessary."""
-    result = submit_review_action(candidate_id, rating, note, expected_artifact_path)
+    result = submit_review_action(candidate_id, rating, note, expected_artifact_path, idempotency_key=idempotency_key)
     if not result.startswith("Rated:"):
+        if idempotency_key:
+            # A newer selection may be visible by the time this POST fails.
+            return result, *(gr.skip() for _ in range(10))
+        preview = safe_preview_path(expected_artifact_path) or None
         return (
             result, gr.update(), gr.update(), gr.update(), gr.update(),
-            candidate_id, "Rating failed; selection kept", safe_preview_path(expected_artifact_path) or None,
+            candidate_id, "Rating failed; selection kept", preview,
             expected_artifact_path, gr.update(), previous_folders,
         )
 
     gallery, info, page_update, page_items = load_candidate_page(
         int(page), filter_status=filter_status, folder=folder
     )
-    if page_items:
+    if page_items or info.startswith("Error:"):
         cid, label, preview, artifact_path = select_first_candidate(page_items)
         return (
             result, gallery, info, page_update, page_items,
@@ -1001,8 +866,14 @@ def rate_and_advance(
         )
 
     _folder_update, folder_info, refreshed_folders = load_folder_choices(root_dir)
+    if folder_info.startswith("Folder error:"):
+        return (
+            result, [], folder_info, page_update, [], "", "Reload this folder to continue.", None, "",
+            gr.update(value=folder), previous_folders,
+        )
     next_folder = next_reviewable_folder(previous_folders, refreshed_folders, folder)
     folder_choices = [(_folder_label(item), item["folder"]) for item in refreshed_folders]
+    folder_choices = retain_previous_folder(folder_choices, folder)
     if next_folder:
         gallery, next_info, page_update, page_items = load_candidate_page(
             0, filter_status=filter_status, folder=next_folder
@@ -1020,14 +891,15 @@ def rate_and_advance(
     )
 
 
-def undo_and_refresh(page: int, filter_status: str, folder: str | None):
-    result = undo_last_action()
-    if result != "Undo: undone":
-        return result, gr.update(), gr.update(), gr.update(), gr.update(), "", "", None, ""
-    gallery, info, page_update, page_items = load_candidate_page(
-        int(page), filter_status=filter_status, folder=folder
+def undo_and_refresh(
+    page: int, filter_status: str, folder: str | None, root_dir: str | None = None,
+    *, idempotency_key: str | None = None,
+):
+    return refresh_after_undo(
+        undo_last_action(idempotency_key=idempotency_key), page, filter_status, folder, root_dir,
+        load_choices=load_folder_choices, load_page=load_candidate_page,
+        select_first=select_first_candidate, workbench=False,
     )
-    return result, gallery, info, page_update, page_items, *select_first_candidate(page_items)
 
 
 def get_profile_status():
@@ -1043,16 +915,6 @@ def get_profile_status():
     except Exception:
         pass
     return "API unavailable"
-
-
-def profile_publish_choices(payload: dict) -> tuple[list[str], str | None]:
-    profiles = payload.get("profiles", []) or []
-    choices = [
-        profile["profile_version"]
-        for profile in profiles
-        if profile.get("status") in {"completed", "built"}
-    ]
-    return choices, (choices[0] if choices else None)
 
 
 def load_profile_publish_choices():
@@ -1310,35 +1172,6 @@ CONFIG_TOOLTIP_JS = f"""
 """
 
 
-REVIEW_SHORTCUTS_JS = """
-(() => {
-    const buttonByKey = {
-        '1': 'like-btn',
-        '2': 'neutral-btn',
-        '3': 'dislike-btn',
-        '4': 'favorite-btn',
-    };
-    document.addEventListener('keydown', (event) => {
-        const active = document.activeElement;
-        if (['INPUT', 'TEXTAREA', 'SELECT'].includes(active?.tagName) || active?.isContentEditable) return;
-        if (event.ctrlKey && event.key.toLowerCase() === 'z') {
-            const undoButton = document.querySelector('#undo-btn button') || document.querySelector('#undo-btn');
-            if (undoButton) {
-                event.preventDefault();
-                undoButton.click();
-            }
-            return;
-        }
-        const elemId = buttonByKey[event.key];
-        if (!elemId) return;
-        const button = document.querySelector(`#${elemId} button`) || document.querySelector(`#${elemId}`);
-        if (!button) return;
-        event.preventDefault();
-        button.click();
-    });
-})();
-"""
-
 
 def launch_kwargs() -> dict:
     return {
@@ -1354,15 +1187,14 @@ def launch_kwargs() -> dict:
 def load_config():
     """Load configs/models.yaml, return (llm_fields, vlm_fields, adaptive_fields, preference_field, raw_text)."""
     try:
-        with open(CONFIG_FILE, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-    except Exception as e:
+        cfg = read_settings(CONFIG_FILE)
+    except (OSError, ValueError) as e:
         return ([str(e)] * 7, [str(e)] * 2, [str(e)] * 10, [False, "0.50", "0.50"], "")
 
-    llm = cfg.get("llm", {}) or {}
-    vlm = cfg.get("vlm", {}) or {}
-    adaptive = cfg.get("adaptive", {}) or {}
-    pm = cfg.get("preference_memory", {}) or {}
+    llm = cfg.get("llm") or {}
+    vlm = cfg.get("vlm") or {}
+    adaptive = cfg.get("adaptive") or {}
+    pm = cfg.get("preference_memory") or {}
 
     llm_fields = [
         llm.get("provider", ""),
@@ -1394,7 +1226,7 @@ def load_config():
         str(pm.get("base_score_weight", 0.50)),
         str(pm.get("preference_score_weight", 0.50)),
     ]
-    raw_text = yaml.dump(cfg, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    raw_text = render_settings(cfg)
     return llm_fields, vlm_fields, adaptive_fields, pm_fields, raw_text
 
 
@@ -1408,65 +1240,47 @@ def save_config(llm_provider, llm_model, llm_api_key_env, llm_base_url,
                 pm_enabled, pm_base_score_weight, pm_preference_score_weight, raw_text):
     """Save edited fields back to configs/models.yaml, preserving other sections."""
     try:
-        with open(CONFIG_FILE, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-    except Exception:
-        cfg = {}
+        cfg = read_settings(CONFIG_FILE, allow_missing=True)
+    except (OSError, ValueError) as exc:
+        return f"配置错误：{exc}", raw_text
+    original_raw = render_settings(cfg)
+    try:
+        cfg.setdefault("llm", {})
+        cfg["llm"]["provider"] = llm_provider
+        cfg["llm"]["model"] = llm_model
+        cfg["llm"]["api_key_env"] = llm_api_key_env
+        cfg["llm"]["base_url"] = llm_base_url
+        cfg["llm"]["temperature"] = float(llm_temperature)
+        cfg["llm"]["max_tokens"] = int(llm_max_tokens)
+        cfg["llm"]["timeout_s"] = int(llm_timeout)
 
-    cfg.setdefault("llm", {})
-    cfg["llm"]["provider"] = llm_provider
-    cfg["llm"]["model"] = llm_model
-    cfg["llm"]["api_key_env"] = llm_api_key_env
-    cfg["llm"]["base_url"] = llm_base_url
-    cfg["llm"]["temperature"] = float(llm_temperature)
-    cfg["llm"]["max_tokens"] = int(llm_max_tokens)
-    cfg["llm"]["timeout_s"] = int(llm_timeout)
+        cfg.setdefault("vlm", {})
+        cfg["vlm"]["model"] = vlm_model
+        cfg["vlm"]["base_url"] = vlm_base_url
 
-    cfg.setdefault("vlm", {})
-    cfg["vlm"]["model"] = vlm_model
-    cfg["vlm"]["base_url"] = vlm_base_url
+        cfg.setdefault("adaptive", {})
+        cfg["adaptive"]["sample_interval"] = int(ad_sample_interval)
+        cfg["adaptive"]["merge_gap"] = int(ad_merge_gap)
+        cfg["adaptive"]["merge_score_threshold"] = float(ad_merge_score_threshold)
+        cfg["adaptive"]["worthiness_threshold"] = float(ad_worthiness_threshold)
+        cfg["adaptive"]["refine_threshold"] = float(ad_refine_threshold)
+        cfg["adaptive"]["max_duration"] = float(ad_max_duration)
+        cfg["adaptive"]["vlm_temperature"] = float(ad_vlm_temperature)
+        cfg["adaptive"]["output_ratio"] = float(ad_output_ratio)
+        cfg["adaptive"]["max_output"] = int(ad_max_output)
+        cfg["adaptive"]["gif_fps"] = int(ad_gif_fps)
 
-    cfg.setdefault("adaptive", {})
-    cfg["adaptive"]["sample_interval"] = int(ad_sample_interval)
-    cfg["adaptive"]["merge_gap"] = int(ad_merge_gap)
-    cfg["adaptive"]["merge_score_threshold"] = float(ad_merge_score_threshold)
-    cfg["adaptive"]["worthiness_threshold"] = float(ad_worthiness_threshold)
-    cfg["adaptive"]["refine_threshold"] = float(ad_refine_threshold)
-    cfg["adaptive"]["max_duration"] = float(ad_max_duration)
-    cfg["adaptive"]["vlm_temperature"] = float(ad_vlm_temperature)
-    cfg["adaptive"]["output_ratio"] = float(ad_output_ratio)
-    cfg["adaptive"]["max_output"] = int(ad_max_output)
-    cfg["adaptive"]["gif_fps"] = int(ad_gif_fps)
-
-    cfg.setdefault("preference_memory", {})
-    cfg["preference_memory"]["enabled"] = bool(pm_enabled)
-    cfg["preference_memory"]["base_score_weight"] = float(pm_base_score_weight)
-    cfg["preference_memory"]["preference_score_weight"] = float(pm_preference_score_weight)
-
-    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-
-    new_raw = yaml.dump(cfg, default_flow_style=False, allow_unicode=True, sort_keys=False)
-    return "Saved to " + CONFIG_FILE, new_raw
+        cfg.setdefault("preference_memory", {})
+        cfg["preference_memory"]["enabled"] = bool(pm_enabled)
+        cfg["preference_memory"]["base_score_weight"] = float(pm_base_score_weight)
+        cfg["preference_memory"]["preference_score_weight"] = float(pm_preference_score_weight)
+    except (TypeError, ValueError) as exc:
+        return f"配置错误：{exc}", original_raw
+    return write_settings(CONFIG_FILE, cfg, original_raw)
 
 
 def test_llm_connection():
-    """Quick ping to the configured LLM to verify connectivity."""
-    try:
-        resp = httpx.post(f"{API_BASE}/api/status", timeout=5)
-        if resp.status_code != 200:
-            return f"API server not running (status {resp.status_code})"
-    except Exception:
-        return "API server not running at " + API_BASE
-
-    try:
-        from app.services.llm_client import generate_llm_text, get_llm_settings
-        s = get_llm_settings()
-        out = generate_llm_text("Reply OK", max_tokens=16, timeout=30)
-        return f"OK - provider={s.provider}, model={s.model}, response={out[:50]!r}"
-    except Exception as e:
-        return f"FAIL - {type(e).__name__}: {e}"
+    return check_saved_llm(API_BASE, CONFIG_FILE)
 
 
 # UI
@@ -1491,13 +1305,13 @@ with gr.Blocks(title="GifAgent") as app:
                 )
                 gallery = gr.Gallery(
                     label="Candidate GIFs - liked | disliked | unrated - click to select",
-                    columns=2, height=600, object_fit="contain", allow_preview=True,
+                    columns=2, height=600, object_fit="contain", allow_preview=False,
                     elem_id="candidate-gallery")
                 with gr.Row():
                     filter_dropdown = gr.Dropdown(
                         choices=["candidate", "favorited", "all", "liked", "disliked", "neutral", "rejected"],
                         value="candidate", label="Filter by status")
-                    page_slider = gr.Slider(minimum=0, maximum=1, value=0, step=1, label="Page")
+                    page_slider = gr.Slider(minimum=0, maximum=1, value=0, step=1, label="Page", visible=False)
 
             with gr.Column(scale=3):
                 gr.Markdown("## Rate")
@@ -1522,106 +1336,73 @@ with gr.Blocks(title="GifAgent") as app:
         info_text = gr.Markdown("")
         page_items_state = gr.State([])
         folder_choices_state = gr.State([])
-        selected_artifact_path_state = gr.State("")
+        # Return the displayed ID and expected path in the same browser response.
+        # Server-side state alone can advance to the next file before the UI does.
+        selected_artifact_path_state = gr.Textbox(value="", visible=False, interactive=False)
         status_timer = gr.Timer(10)
 
         # Review events
-        def clear_review_message():
-            return [], gr.update(), gr.update(value=0, maximum=1), [], "", "", None, ""
-
-        load_folders_btn.click(
-            fn=load_folder_choices,
-            inputs=[review_root_input],
-            outputs=[folder_dropdown, info_text, folder_choices_state],
-        ).then(
-            fn=clear_review_message,
-            outputs=[
-                gallery, info_text, page_slider, page_items_state,
-                candidate_id_input, selected_label, selected_preview,
-                selected_artifact_path_state,
-            ],
-        )
-
         def refresh_page(page, filtr, folder):
             gal, info, p, page_items = load_candidate_page(int(page), filter_status=filtr, folder=folder)
             return gal, info, p, page_items, *select_first_candidate(page_items)
 
-        page_slider.change(fn=refresh_page, inputs=[page_slider, filter_dropdown, folder_dropdown],
-                           outputs=[
-                               gallery, info_text, page_slider, page_items_state,
-                               candidate_id_input, selected_label, selected_preview,
-                               selected_artifact_path_state,
-                           ])
-        filter_dropdown.change(fn=lambda f, folder: refresh_page(0, f, folder),
-                               inputs=[filter_dropdown, folder_dropdown],
-                               outputs=[
-                                   gallery, info_text, page_slider, page_items_state,
-                                   candidate_id_input, selected_label, selected_preview,
-                                   selected_artifact_path_state,
-                               ])
-        folder_dropdown.change(fn=lambda folder, f: load_folder_page(folder, f),
-                               inputs=[folder_dropdown, filter_dropdown],
-                               outputs=[
-                                   gallery, info_text, page_slider, page_items_state,
-                                   candidate_id_input, selected_label, selected_preview,
-                                   selected_artifact_path_state,
-                               ])
-        gallery.select(fn=select_candidate, inputs=[page_items_state],
-                       outputs=[
-                           candidate_id_input, selected_label, selected_preview,
-                           selected_artifact_path_state,
-                       ])
+        stamp = gr.Textbox(value="", visible=False, interactive=False)
+        selection_outputs = [
+            candidate_id_input, selected_label, selected_preview,
+            selected_artifact_path_state,
+        ]
+        page_outputs = [gallery, info_text, page_slider, page_items_state, *selection_outputs, stamp]
 
-        undo_btn.click(
-            fn=undo_and_refresh,
-            inputs=[page_slider, filter_dropdown, folder_dropdown],
+        bind_folder_loader(
+            load_folders_btn, load_folder_choices, load_folder_page,
+            [review_root_input, filter_dropdown],
+            [folder_dropdown, folder_choices_state], page_outputs,
+        )
+
+        page_slider.change(
+            fn=with_gallery_stamp(refresh_page),
+            inputs=[page_slider, filter_dropdown, folder_dropdown], outputs=page_outputs,
+        )
+        filter_dropdown.change(
+            fn=with_gallery_stamp(lambda f, folder: refresh_page(0, f, folder)),
+            inputs=[filter_dropdown, folder_dropdown], outputs=page_outputs,
+        )
+        folder_dropdown.input(
+            fn=with_gallery_stamp(lambda folder, f: load_folder_page(folder, f)),
+            inputs=[folder_dropdown, filter_dropdown], outputs=page_outputs,
+        )
+        bind_gallery_selection(gallery, select_candidate, page_items_state, stamp, selection_outputs)
+
+        receipt = gr.Textbox(value="", visible=False, interactive=False)
+        bind_review_action(
+            undo_btn, "undo", undo_and_refresh, receipt, stamp,
+            inputs=[page_slider, filter_dropdown, folder_dropdown, review_root_input],
             outputs=[
                 feedback_output, gallery, info_text, page_slider,
                 page_items_state, candidate_id_input, selected_label,
                 selected_preview, selected_artifact_path_state,
+                folder_dropdown, folder_choices_state,
             ],
         )
+        for button, action in (
+            (like_btn, "like"), (neutral_btn, "neutral"),
+            (dislike_btn, "dislike"), (skip_btn, "favorite"),
+        ):
+            bind_review_action(
+                button, action, rate_and_advance, receipt, stamp,
+                inputs=[
+                    candidate_id_input, note_input, selected_artifact_path_state,
+                    page_slider, filter_dropdown, folder_dropdown, review_root_input,
+                    folder_choices_state,
+                ],
+                outputs=[
+                    feedback_output, gallery, info_text, page_slider,
+                    page_items_state, candidate_id_input, selected_label,
+                    selected_preview, selected_artifact_path_state, folder_dropdown,
+                    folder_choices_state,
+                ],
+            )
 
-        like_btn.click(fn=lambda c, n, ep, p, f, folder, root, folders: rate_and_advance(c, "like", n, ep, p, f, folder, root, folders),
-                       inputs=[
-                           candidate_id_input, note_input, selected_artifact_path_state,
-                           page_slider, filter_dropdown, folder_dropdown, review_root_input, folder_choices_state,
-                       ],
-                       outputs=[
-                           feedback_output, gallery, info_text, page_slider,
-                           page_items_state, candidate_id_input, selected_label,
-                           selected_preview, selected_artifact_path_state, folder_dropdown, folder_choices_state,
-                       ])
-        neutral_btn.click(fn=lambda c, n, ep, p, f, folder, root, folders: rate_and_advance(c, "neutral", n, ep, p, f, folder, root, folders),
-                          inputs=[
-                              candidate_id_input, note_input, selected_artifact_path_state,
-                              page_slider, filter_dropdown, folder_dropdown, review_root_input, folder_choices_state,
-                          ],
-                          outputs=[
-                              feedback_output, gallery, info_text, page_slider,
-                              page_items_state, candidate_id_input, selected_label,
-                              selected_preview, selected_artifact_path_state, folder_dropdown, folder_choices_state,
-                          ])
-        dislike_btn.click(fn=lambda c, n, ep, p, f, folder, root, folders: rate_and_advance(c, "dislike", n, ep, p, f, folder, root, folders),
-                          inputs=[
-                              candidate_id_input, note_input, selected_artifact_path_state,
-                              page_slider, filter_dropdown, folder_dropdown, review_root_input, folder_choices_state,
-                          ],
-                          outputs=[
-                              feedback_output, gallery, info_text, page_slider,
-                              page_items_state, candidate_id_input, selected_label,
-                              selected_preview, selected_artifact_path_state, folder_dropdown, folder_choices_state,
-                          ])
-        skip_btn.click(fn=lambda c, n, ep, p, f, folder, root, folders: rate_and_advance(c, "favorite", n, ep, p, f, folder, root, folders),
-                       inputs=[
-                           candidate_id_input, note_input, selected_artifact_path_state,
-                           page_slider, filter_dropdown, folder_dropdown, review_root_input, folder_choices_state,
-                       ],
-                       outputs=[
-                           feedback_output, gallery, info_text, page_slider,
-                           page_items_state, candidate_id_input, selected_label,
-                           selected_preview, selected_artifact_path_state, folder_dropdown, folder_choices_state,
-                       ])
         app.load(
             fn=lambda: ([], "Choose a data folder to review.", gr.update(value=0, maximum=1), []),
             outputs=[gallery, info_text, page_slider, page_items_state],
@@ -1681,7 +1462,7 @@ with gr.Blocks(title="GifAgent") as app:
                     gr.Markdown("### Folder Queue")
                     dir_input = gr.Textbox(
                         label="Video Directory",
-                        value="C:/Users/sunhao/Desktop/ToWatch/CumForKate",
+                        value="",
                         placeholder="Path to video directory...")
                     limit_input = gr.Number(label="Limit (0=all)", value=0, precision=0)
                     ext_input = gr.Textbox(
@@ -1750,6 +1531,7 @@ with gr.Blocks(title="GifAgent") as app:
                             llm_max_tokens = config_textbox("llm.max_tokens", value="")
                         with gr.Column(min_width=160):
                             llm_timeout = config_textbox("llm.timeout_s", value="")
+                    gr.Markdown("测试连接使用已保存的配置，会向模型发送一次简短请求。")
                     test_llm_btn = gr.Button("Test LLM Connection")
                     test_llm_output = gr.Textbox(label="LLM Test", interactive=False)
 
@@ -1792,6 +1574,8 @@ with gr.Blocks(title="GifAgent") as app:
 
         def _reload():
             llm_f, vlm_f, ad_f, pm_f, raw = load_config()
+            if not raw:
+                return [*(gr.skip() for _ in all_inputs), f"配置错误：{llm_f[0]}"]
             return [*llm_f, *vlm_f, *ad_f, *pm_f, raw, "Loaded from " + CONFIG_FILE]
 
         all_inputs = [llm_provider, llm_model, llm_api_key_env, llm_base_url,

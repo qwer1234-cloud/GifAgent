@@ -134,6 +134,38 @@ def test_load_folder_choices_hides_duplicate_export_when_none_unrated(monkeypatc
     assert "fully rated" in result[1]
 
 
+def test_load_folder_choices_hides_missing_only_folders(monkeypatch):
+    from app.ui.tabs import review
+
+    class FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "root": r"D:\exports\adaptive_test",
+                "folders": [
+                    {
+                        "folder": r"D:\exports\adaptive_test\Gone",
+                        "relative_folder": "Gone",
+                        "count": 8,
+                        "missing_count": 8,
+                        "status_counts": {},
+                        "unmaterialized_count": 0,
+                        "missing_only": True,
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(review.httpx, "get", lambda *_args, **_kwargs: FakeResponse())
+
+    result = review.load_folder_choices(r"D:\exports\adaptive_test")
+
+    assert result[3] == 0
+    assert result[2] == []
+    assert "fully rated" in result[1] or "No reviewable folders" in result[1]
+
+
 def test_rate_and_advance_selects_next_gif_in_current_folder(monkeypatch):
     from app.ui.tabs import review as candidate_review
 
@@ -319,7 +351,8 @@ def test_non_candidate_filter_updates_local_queue_without_reload():
     )
 
     assert calls == {"load_page": 0, "load_folders": 0}
-    assert [item["candidate_id"] for item in result[4]] == ["cand-b"]
+    # Rating a favorite doesn't remove its membership from the server's list.
+    assert result[4] == items
     assert result[5] == "cand-b"
 
 

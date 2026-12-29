@@ -239,11 +239,62 @@ def _insert_video_clip(
 # ---------------------------------------------------------------------------
 
 
+def test_vector_read_count_is_bounded_by_batches_and_ignores_preference():
+    from contextlib import closing
+
+    from app.services.library_search import LibrarySearchService
+    from app.services.workbench_schema import SearchQuery
+
+    with closing(_in_memory_db()) as conn:
+        _seed_candidates(conn, count=80)
+        conn.execute("UPDATE candidate_vectors SET vector_type='preference' WHERE candidate_id LIKE '%0'")
+        conn.commit()
+        svc = LibrarySearchService(conn, embedder=lambda text: [1.0] + [0.0] * (EMBEDDING_DIM - 1))
+        reference = svc.search(SearchQuery(text="performance"), limit=48)
+        selects = []
+        def record_vector_reads(sql):
+            columns, _, source = sql.upper().partition("FROM")
+            if "VECTOR_BLOB" in columns and "CANDIDATE_VECTORS" in source:
+                selects.append(sql)
+
+        conn.set_trace_callback(record_vector_reads)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32)
+        assert svc.search(SearchQuery(text="performance"), limit=48) == reference
+        assert 1 <= len(selects) <= 3
+        assert svc.index_health().vectors_available == 72
+
+
+def test_collection_only_computes_each_pair_distance_once(monkeypatch):
+    from contextlib import closing
+
+    from app.services import collections
+    from app.services.library_search import LibrarySearchService
+    from app.services.workbench_schema import SearchQuery
+
+    with closing(_in_memory_db()) as conn:
+        _seed_candidates(conn, count=60)
+        svc = LibrarySearchService(conn)
+        items = svc.search(SearchQuery(), limit=60).items
+        calls = 0
+        distance = collections._cosine_distance
+
+        def count(left, right):
+            nonlocal calls
+            calls += 1
+            return distance(left, right)
+
+        monkeypatch.setattr(collections, "_cosine_distance", count)
+        selections = collections.CollectionService(conn, svc)._farthest_first_select(items, 12, 0.5)
+        assert len(selections) == 12
+        assert calls <= sum(range(60 - 11, 60))
+
+
 class TestSearchPerformance:
     """Search must stay under 5 s for 10k rows and never exceed 24 items/page."""
 
     @pytest.fixture(scope="class")
-    def large_db(self):
+    @staticmethod
+    def large_db():
         """Seed a database with 10,000 candidate rows, vectors, and FTS."""
         conn = _in_memory_db()
         _seed_candidates(conn, 10_000, with_vectors=True, with_fts=True)
@@ -318,7 +369,8 @@ class TestTimelineThumbnailLimit:
     """Timeline must cap thumbnails at 60."""
 
     @pytest.fixture(scope="class")
-    def timeline_db(self):
+    @staticmethod
+    def timeline_db():
         """Seed a database with media, clips, and many candidates."""
         conn = _in_memory_db()
 

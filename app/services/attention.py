@@ -163,6 +163,7 @@ def _migration_conflicts(library_conn: sqlite3.Connection, limit: int) -> List[A
     try:
         rows = library_conn.execute(
             """SELECT sha256, COUNT(*) as cnt, GROUP_CONCAT(media_id) as media_ids,
+                      MIN(media_id) as first_id,
                       MIN(created_at) as created_at
                FROM media
                WHERE sha256 IS NOT NULL
@@ -188,8 +189,8 @@ def _migration_conflicts(library_conn: sqlite3.Connection, limit: int) -> List[A
                        "Media IDs: {ids}".format(
                            sha=short_sha, cnt=cnt, ids=row["media_ids"]
                        ),
-                action_label="Resolve",
-                action_target="/api/workbench/conflicts?sha256={sha}".format(sha=row["sha256"]),
+                action_label="Inspect first copy",
+                action_target="/api/media/{mid}".format(mid=row["first_id"]),
                 created_at=row["created_at"],
             )
         )
@@ -231,8 +232,8 @@ def _profile_publishes(library_conn: sqlite3.Connection, limit: int) -> List[Att
                 severity="info",
                 title=title,
                 detail=detail,
-                action_label="View Profile",
-                action_target="/api/preference/profile/{v}".format(v=version),
+                action_label="View Profiles",
+                action_target="/api/preference/profiles",
                 created_at=row["published_at"],
             )
         )
@@ -267,8 +268,8 @@ def _high_value_reviews(library_conn: sqlite3.Connection, limit: int) -> List[At
                 detail="Candidate {cid} from {path} scored {s:.2f} and awaits review.".format(
                     cid=row["candidate_id"], path=row["source_video_path"], s=score
                 ),
-                action_label="Review",
-                action_target="/api/candidates/{cid}".format(cid=row["candidate_id"]),
+                action_label="View score",
+                action_target="/api/candidates/{cid}/explanation".format(cid=row["candidate_id"]),
                 created_at=row["created_at"],
             )
         )

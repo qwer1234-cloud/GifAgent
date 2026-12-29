@@ -13,7 +13,7 @@ from typing import Any
 import gradio as gr
 import httpx
 
-API_BASE = "http://127.0.0.1:8000"
+from app.ui.api_client import API_BASE
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +61,31 @@ def _api_post(path: str, json_data: dict | None = None) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _refresh_champion() -> Any:
+    champion = _api_get("/api/quality/champions/current")
+    if champion == {"error": "Not found"}:
+        return {"message": "No current champion"}
+    return champion
+
+
+def _do_promote(config_id: str, confirmation: str) -> str:
+    config_id = (config_id or "").strip()
+    confirmation = (confirmation or "").strip()
+    if not config_id:
+        return "Error: Config ID is required"
+    if not confirmation:
+        return "Error: Confirmation is required"
+    if confirmation != config_id:
+        return "Error: Confirmation string does not match"
+    result = _api_post(
+        f"/api/quality/champions/{config_id}/promote",
+        json_data={"confirmation": confirmation},
+    )
+    if isinstance(result, dict) and "error" in result:
+        return f"Error: {result['error']}"
+    return json.dumps(result, indent=2)
+
+
 def build_lab_tab() -> dict[str, Any]:
     """Build the Gradio Lab tab components inside the current Blocks context.
 
@@ -70,6 +95,7 @@ def build_lab_tab() -> dict[str, Any]:
         All Gradio components keyed by name.
     """
     gr.Markdown("## Quality Lab")
+    gr.Markdown(f"[打开 Lighthouse 窗口盲评]({API_BASE}/lighthouse-ab)")
 
     # ---- Experiment Runs --------------------------------------------------
 
@@ -228,34 +254,11 @@ def build_lab_tab() -> dict[str, Any]:
             return {"error": sc["error"]}
         return sc.get("scorecard", {})
 
-    # ---- Refresh champion -------------------------------------------------
-
-    def _refresh_champion():
-        champ = _api_get("/api/quality/champions/current")
-        if isinstance(champ, dict) and "error" in champ:
-            return {"message": "No current champion"}
-        return champ
-
     # ---- Refresh history --------------------------------------------------
 
     def _refresh_history():
         history = _api_get("/api/quality/champions/history")
         return _format_history(history)
-
-    # ---- Promote ----------------------------------------------------------
-
-    def _do_promote(config_id: str, confirmation: str):
-        if not config_id or not config_id.strip():
-            return "Error: Config ID is required"
-        if not confirmation or not confirmation.strip():
-            return "Error: Confirmation is required"
-        result = _api_post(
-            f"/api/quality/champions/{config_id.strip()}/promote",
-            json_data={"confirmation": confirmation.strip()},
-        )
-        if isinstance(result, dict) and "error" in result:
-            return f"Error: {result['error']}"
-        return json.dumps(result, indent=2)
 
     # ---- Rollback ---------------------------------------------------------
 

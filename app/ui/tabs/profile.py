@@ -18,9 +18,9 @@ from app.services.embedding import (
     EmbeddingServiceUnavailable,
     check_embedding_service,
 )
+from app.ui.api_client import API_BASE
 from app.ui.components.common import _format_api_error
-
-API_BASE = "http://127.0.0.1:8000"
+from app.ui.review_display import profile_publish_choices as profile_publish_choices
 
 _BACKFILL_STATE_LOCK = threading.Lock()
 _BACKFILL_THREAD: threading.Thread | None = None
@@ -94,16 +94,6 @@ def get_profile_status():
     except Exception:
         pass
     return "API unavailable"
-
-
-def profile_publish_choices(payload: dict) -> tuple[list[str], str | None]:
-    profiles = payload.get("profiles", []) or []
-    choices = [
-        profile["profile_version"]
-        for profile in profiles
-        if profile.get("status") in {"completed", "built"}
-    ]
-    return choices, (choices[0] if choices else None)
 
 
 def load_profile_publish_choices():

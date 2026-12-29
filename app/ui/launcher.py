@@ -48,23 +48,24 @@ def _setup_runtime_files(exe_dir):
     os.makedirs(data_dir, exist_ok=True)
     os.makedirs(os.path.join(data_dir, "faiss"), exist_ok=True)
 
-    # If exe is inside the project (dist/GifAgentUI/), link to project's data
-    # so the user sees existing candidates/exports without a 70GB copy.
-    project_data = os.path.normpath(os.path.join(exe_dir, "..", "..", "data"))
-    if os.path.exists(os.path.join(project_data, "library.db")):
-        _link_data_files(exe_dir, data_dir, project_data)
+    # Only the in-project bundle has a project library two levels above it.
+    parent = os.path.dirname(os.path.abspath(exe_dir))
+    if getattr(sys, "frozen", False) and os.path.basename(parent).casefold() == "dist":
+        project_data = os.path.join(os.path.dirname(parent), "data")
+        if os.path.isfile(os.path.join(project_data, "library.db")):
+            _link_data_files(exe_dir, data_dir, project_data)
 
 
 def _link_data_files(exe_dir, data_dir, project_data):
     """Copy small data files (DB, FAISS) and junction large dirs (exports)."""
     import subprocess
 
-    # Copy library.db if missing
-    exe_db = os.path.join(data_dir, "library.db")
-    src_db = os.path.join(project_data, "library.db")
-    if not os.path.exists(exe_db) and os.path.exists(src_db):
-        shutil.copy2(src_db, exe_db)
-        print(f"Copied library.db ({os.path.getsize(src_db) // 1024 // 1024}MB)")
+    from pathlib import Path
+    from app.services.library_seed import seed_library
+
+    exe_db = Path(data_dir) / "library.db"
+    if seed_library(Path(project_data) / "library.db", exe_db):
+        print(f"Copied library.db ({exe_db.stat().st_size // 1024 // 1024}MB)")
 
     # Copy FAISS index if missing
     src_faiss = os.path.join(project_data, "faiss")
@@ -203,20 +204,6 @@ def resolve_gradio_port(
     return port
 
 
-def _stage_worker_counts() -> tuple[int, int]:
-    """Read gpu/cpu worker counts from models.yaml. Defaults stay at 1."""
-    from app.config import load_config
-
-    try:
-        cfg = load_config() or {}
-    except Exception:
-        cfg = {}
-    te = cfg.get("task_engine") or {}
-    gpu = max(1, int(te.get("gpu_stage_workers", 1)))
-    cpu = max(1, int(te.get("cpu_stage_workers", 1)))
-    return gpu, cpu
-
-
 def _start_task_worker():
     """Start GPU-class and CPU-class task worker daemon threads.
 
@@ -226,30 +213,20 @@ def _start_task_worker():
     import threading as _threading
 
     from app.task_engine import (
-        AdaptivePipelineAdapter,
         CPU_STAGES,
         GPU_STAGES,
-        StageName,
         TaskRepository,
         TaskWorker,
         connect_task_db,
     )
 
+    from app.task_engine.worker_setup import build_adapters, stage_worker_counts
+
     try:
         stop_event = _threading.Event()
-        gpu_n, cpu_n = _stage_worker_counts()
+        gpu_n, cpu_n = stage_worker_counts()
+        connect_task_db().close()  # Finish migrations before starting concurrent workers.
         threads: list = []
-
-        all_stages: list[StageName] = [
-            "discover",
-            "sample",
-            "vlm",
-            "refine",
-            "synthesize",
-            "rank_dedup",
-            "gif_clip",
-            "materialize",
-        ]
 
         def _spawn(worker_id: str, stage_names: tuple[str, ...], name: str):
             def _loop():
@@ -257,11 +234,8 @@ def _start_task_worker():
                 try:
                     conn = connect_task_db()
                     repo = TaskRepository(conn)
-                    adapters: dict[StageName, AdaptivePipelineAdapter] = {
-                        stage: AdaptivePipelineAdapter(stage) for stage in all_stages
-                    }
                     worker = TaskWorker(
-                        repo, worker_id, adapters, stage_names=stage_names,
+                        repo, worker_id, build_adapters(), stage_names=stage_names,
                     )
                     worker.run_forever(poll_seconds=2.0, stop_event=stop_event)
                 except Exception as exc:
@@ -385,9 +359,26 @@ def _run_script_mode():
     script_argv = [script_path] + sys.argv[idx + 2:]
     sys.argv = script_argv
 
-    # Set CWD to exe dir so relative paths (configs/, data/) resolve
-    if getattr(sys, "frozen", False):
+    # Isolated packaging scripts must never initialize production data first.
+    isolated = os.environ.get("GIFAGENT_SCRIPT_RUNTIME")
+    if isolated:
+        from pathlib import Path
+        from app.packaging_safety import no_links
+        from app.runtime_lock import hold_runtime
+        root = no_links(Path(isolated))
+        if not (root / "configs/models.yaml").is_file():
+            raise RuntimeError("Isolated script runtime requires its own config")
+        for key in ("GIFAGENT_CONFIG", "GIFAGENT_TASK_DB", "GIFAGENT_LIBRARY_DB"):
+            value = os.environ.get(key)
+            if not value or not Path(value).resolve().is_relative_to(root):
+                raise RuntimeError(f"Isolated runtime path escapes sandbox: {key}")
+        hold_runtime(root)
+        os.chdir(root)
+    elif getattr(sys, "frozen", False):
+        from pathlib import Path
+        from app.runtime_lock import hold_runtime
         exe_dir = os.path.dirname(sys.executable)
+        hold_runtime(Path(exe_dir))
         os.chdir(exe_dir)
         _setup_runtime_files(exe_dir)
 
@@ -406,6 +397,9 @@ def main():
         exe_dir = os.path.dirname(sys.executable)
     else:
         exe_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from pathlib import Path
+    from app.runtime_lock import hold_runtime
+    hold_runtime(Path(exe_dir))
     os.chdir(exe_dir)
     print(f"Working dir: {exe_dir}")
 

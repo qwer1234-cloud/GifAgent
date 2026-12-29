@@ -68,7 +68,6 @@ from app.ui.tabs.profile import (  # noqa: F401
 
 from app.ui.api_client import GifAgentApiClient, API_BASE
 from app.ui.workbench import WorkbenchContext, build_workbench, launch_kwargs
-from app.ui import legacy_candidate_review as _legacy_candidate_review
 
 # ---------------------------------------------------------------------------
 # Bootstrap
@@ -163,11 +162,13 @@ context = WorkbenchContext(
     client=client,
     allowed_paths=(),  # override with launch_kwargs allowed_paths
 )
-app = (
-    _legacy_candidate_review.app
-    if os.environ.get(LEGACY_QUEUE_ENV)
-    else build_workbench(context)
-)
+if os.environ.get(LEGACY_QUEUE_ENV):
+    # Importing the historical module constructs its entire Gradio layout.
+    from app.ui import legacy_candidate_review as _legacy_candidate_review
+
+    app = _legacy_candidate_review.app
+else:
+    app = build_workbench(context)
 
 
 if __name__ == "__main__":

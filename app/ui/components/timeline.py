@@ -11,6 +11,44 @@ import html
 from typing import Any
 
 
+TIMELINE_JS = """
+function selectTimelineSpan(span) {
+  const preview = element.querySelector('#tl-preview');
+  preview.replaceChildren();
+  const src = span.dataset.thumbnail;
+  if (src && src.startsWith("data:image/jpeg;base64,")) {
+    const image = document.createElement('img');
+    image.src = src;
+    image.alt = span.dataset.label;
+    image.style.maxHeight = '120px';
+    preview.append(image);
+  }
+  const info = document.createElement('span');
+  info.textContent = [span.dataset.label, span.dataset.tooltip].filter(Boolean).join(' · ');
+  preview.append(info);
+}
+function openPotPlayer(span) {
+  const target = span.dataset.potplayer;
+  if (target && target.startsWith('potplayer://')) window.location.href = target;
+}
+element.addEventListener('click', event => {
+  const span = event.target.closest('.tl-span');
+  if (span) selectTimelineSpan(span);
+});
+element.addEventListener('dblclick', event => {
+  const span = event.target.closest('.tl-span');
+  if (span) openPotPlayer(span);
+});
+element.addEventListener('keydown', event => {
+  const span = event.target.closest('.tl-span');
+  if (span && (event.key === 'Enter' || event.key === ' ')) {
+    event.preventDefault();
+    selectTimelineSpan(span);
+  }
+});
+"""
+
+
 def build_timeline_html(
     *,
     video_id: str,
@@ -19,6 +57,7 @@ def build_timeline_html(
     scenes: list[dict[str, Any]],
     candidates: list[dict[str, Any]],
     generated_gifs: list[dict[str, Any]],
+    standalone: bool = True,
 ) -> str:
     """Return an HTML+SVG string that draws an interactive timeline.
 
@@ -51,7 +90,7 @@ def build_timeline_html(
     def _x(sec: float) -> float:
         return (sec - start_sec) / duration * timeline_width
 
-    def _span_svg(spans: list[dict], lane: str, colour: str) -> str:
+    def _span_svg(spans: list[dict[str, Any]], lane: str, colour: str) -> str:
         """Build SVG ``<rect>`` elements for a list of spans."""
         if not spans:
             return ""
@@ -78,9 +117,8 @@ def build_timeline_html(
                 f'data-tooltip="{tooltip}" '
                 f'data-potplayer="{html.escape(sp.get("potplayer_target") or "")}" '
                 f'data-thumbnail="{html.escape(sp.get("thumbnail_path") or "")}" '
-                f'class="tl-span" '
-                f'onclick="selectTimelineSpan(this)" '
-                f'ondblclick="openPotPlayer(this)" '
+                f'class="tl-span" tabindex="0" role="button" aria-label="{label} {tooltip}" '
+                f'style="cursor:pointer" '
                 f'/>'
             )
         return "\n".join(rects)
@@ -92,9 +130,10 @@ def build_timeline_html(
     while t < end_sec:
         x = _x(t)
         label = _format_tick_label(t)
+        anchor = "start" if x < 24 else "end" if x > timeline_width - 24 else "middle"
         ticks_html += (
             f'<text x="{x:.1f}" y="{timeline_height - 2}" '
-            f'font-size="10" fill="#999" text-anchor="middle">{label}</text>'
+            f'font-size="10" fill="#999" text-anchor="{anchor}">{label}</text>'
         )
         t += tick_interval
 
@@ -139,38 +178,12 @@ def build_timeline_html(
     </div>
     """
 
-    script = """
-    <script>
-    function selectTimelineSpan(el) {
-      var preview = document.getElementById('tl-preview');
-      var thumb = el.getAttribute('data-thumbnail');
-      var label = el.getAttribute('data-label');
-      if (thumb) {
-        preview.innerHTML = '<div style="text-align:center">'
-          + '<img src="' + thumb + '" style="max-height:120px; border-radius:4px;'
-          + ' display:block; margin:0 auto;" />'
-          + '<span style="font-size:12px; color:#ccc; margin-top:4px;">'
-          + label + '</span></div>';
-      } else {
-        preview.innerHTML = '<span style="color:#aaa;">'
-          + (label || 'No preview available') + '</span>';
-      }
-    }
-    function openPotPlayer(el) {
-      var target = el.getAttribute('data-potplayer');
-      if (target) {
-        // Dispatch to desktop launcher via POST
-        fetch('/api/workbench/launch-potplayer', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({target: target})
-        }).catch(function(e) {
-          console.warn('PotPlayer launch failed:', e);
-        });
-      }
-    }
-    </script>
-    """
+    if not any(sp.get("potplayer_target") for sp in scenes + candidates + generated_gifs):
+        potplayer_hint = ""
+    script = (
+        "<script>((element) => {" + TIMELINE_JS + "})(document.currentScript.parentElement)</script>"
+        if standalone else ""
+    )
 
     return (
         f'<div id="timeline-{html.escape(video_id)}" '

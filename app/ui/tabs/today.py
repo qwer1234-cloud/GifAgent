@@ -6,7 +6,15 @@
 
 from __future__ import annotations
 
+from html import escape
+from typing import TYPE_CHECKING, Any
+
 import gradio as gr
+
+from app.ui.api_client import API_BASE
+
+if TYPE_CHECKING:
+    from app.ui.workbench import WorkbenchContext
 
 # ── Severity colour palette ──────────────────────────────────────────────
 
@@ -23,7 +31,7 @@ _SEVERITY_LABELS = {
 }
 
 
-def _render_summary(items: list[dict]) -> str:
+def _render_summary(items: list[dict[str, Any]]) -> str:
     """Return a short Markdown summary line for the attention inbox."""
     counts: dict[str, int] = {}
     for item in items:
@@ -46,16 +54,16 @@ def _render_summary(items: list[dict]) -> str:
     return " | ".join(parts)
 
 
-def _render_card(item: dict) -> str:
+def _render_card(item: dict[str, Any]) -> str:
     """Return an HTML card for a single attention item."""
     sev = item.get("severity", "info")
     colour = _SEVERITY_COLORS.get(sev, "#6c757d")
     label = _SEVERITY_LABELS.get(sev, "Info")
-    title = item.get("title", "")
-    detail = item.get("detail", "")
-    created_at = item.get("created_at", "")
-    action_label = item.get("action_label", "")
-    action_target = item.get("action_target", "")
+    title = escape(str(item.get("title", "")))
+    detail = escape(str(item.get("detail", "")))
+    created_at = escape(str(item.get("created_at", "")))
+    action_label = escape(str(item.get("action_label", "")))
+    action_target = escape(API_BASE + item["action_target"])
 
     return f"""<div style="border:1px solid {colour};border-radius:8px;
 padding:12px;margin:8px 0;background:#f8f9fa">
@@ -66,7 +74,7 @@ padding:12px;margin:8px 0;background:#f8f9fa">
   <p style="margin:6px 0;color:#333">{detail}</p>
   <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.85em">
     <span style="color:#666">{created_at}</span>
-    <a href="{action_target}" style="color:{colour};text-decoration:none;font-weight:bold">{action_label}</a>
+    <a href="{action_target}" target="_blank" rel="noopener" style="color:{colour};text-decoration:none;font-weight:bold">{action_label}</a>
   </div>
 </div>"""
 
@@ -81,7 +89,7 @@ def _render_warnings(warnings: list[str]) -> str:
         "<strong>Source warnings:</strong><ul>"
     ]
     for w in warnings:
-        parts.append(f"<li>{w}</li>")
+        parts.append(f"<li>{escape(w)}</li>")
     parts.append("</ul></div>")
     return "".join(parts)
 
@@ -89,7 +97,7 @@ def _render_warnings(warnings: list[str]) -> str:
 # ── Tab builder ──────────────────────────────────────────────────────────
 
 
-def build_today_tab(context) -> None:
+def build_today_tab(context: WorkbenchContext, *, app: gr.Blocks | None = None) -> None:
     """Build the Today summary tab with attention inbox cards."""
     gr.Markdown("## Today")
 
@@ -97,14 +105,14 @@ def build_today_tab(context) -> None:
         refresh_btn = gr.Button("Refresh", variant="primary", scale=0)
 
         summary_md = gr.Markdown(
-            value='<span style="color:green">All clear</span>'
+            value="Loading attention inbox…"
         )
 
         cards_html = gr.HTML(value="")
 
     # ── Refresh handler ──────────────────────────────────────────────────
 
-    def _do_refresh():
+    def _do_refresh() -> tuple[str, str]:
         try:
             client = context.client
             data = client.get_attention(limit=100)
@@ -115,7 +123,7 @@ def build_today_tab(context) -> None:
             items = data.get("items", [])
             warnings = data.get("source_warnings", [])
 
-            summary = _render_summary(items)
+            summary = "Some sources unavailable" if warnings and not items else _render_summary(items)
             cards = "".join(_render_card(item) for item in items)
             warning_html = _render_warnings(warnings)
 
@@ -132,7 +140,7 @@ def build_today_tab(context) -> None:
             return (
                 "Error loading attention data",
                 f"<div style='color:red;padding:8px'>"
-                f"Failed to load: {exc}</div>",
+                f"Failed to load: {escape(str(exc))}</div>",
             )
 
     refresh_btn.click(
@@ -141,9 +149,5 @@ def build_today_tab(context) -> None:
         outputs=[summary_md, cards_html],
     )
 
-    # Auto-load on page load
-    refresh_btn.click(
-        fn=_do_refresh,
-        inputs=[],
-        outputs=[summary_md, cards_html],
-    )
+    if app is not None:
+        app.load(fn=_do_refresh, outputs=[summary_md, cards_html])

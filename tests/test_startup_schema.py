@@ -1,7 +1,47 @@
 """Regression tests for schemas required immediately after application startup."""
 from __future__ import annotations
 
+from contextlib import closing
 import sqlite3
+
+
+def test_standalone_api_can_rebuild_before_first_preference_request(monkeypatch, tmp_path):
+    """Run the actual FastAPI startup path with a brand new library."""
+    from fastapi.testclient import TestClient
+    from app import db, main
+
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "library.db"))
+    monkeypatch.setattr(main, "load_config", lambda: None)
+    with TestClient(main.app, raise_server_exceptions=False) as client:
+        response = client.post("/api/workbench/search/rebuild")
+        assert response.status_code == 200, response.text
+        assert response.json()["errors"] == response.json()["scanned"] == 0
+        health = client.get("/api/workbench/search/index-health")
+        assert health.status_code == 200, health.text
+        assert health.json()["total_candidates"] == 0
+
+
+def test_base_init_skips_absent_candidates_but_repairs_an_existing_library(monkeypatch, tmp_path, caplog):
+    from app import db
+
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "library.db"))
+    db.init_db()
+    with closing(db.get_connection()) as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='candidate_gifs'").fetchone()
+    assert "Auto FTS rebuild check failed" not in caplog.text
+
+    db.init_db(apply_preference=True)
+    with closing(db.get_connection()) as conn, conn:
+        conn.execute(
+            """INSERT INTO candidate_gifs
+               (candidate_id, source_run_id, source_run_candidate_id,
+                source_video_sha256, source_video_path, start_sec, end_sec)
+               VALUES ('c1', 'r1', 'rc1', 'v1', 'v1.mp4', 0, 1)"""
+        )
+        assert not conn.execute("SELECT 1 FROM candidate_search_fts").fetchone()
+    db.init_db()
+    with closing(db.get_connection()) as conn:
+        assert [r[0] for r in conn.execute("SELECT candidate_id FROM candidate_search_fts")] == ["c1"]
 
 
 def test_init_db_applies_workbench_schemas(monkeypatch, tmp_path):

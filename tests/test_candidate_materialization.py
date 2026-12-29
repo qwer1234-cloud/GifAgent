@@ -2,6 +2,12 @@
 
 import sqlite3
 
+import pytest
+
+# These tests exercise candidate identity and storage. Keep vector writes
+# working against the in-memory database without starting a real model.
+pytestmark = pytest.mark.usefixtures("qualification_embeddings")
+
 
 def test_materialize_run_candidate_is_idempotent():
     from app.services.preference_schema import apply_preference_schema

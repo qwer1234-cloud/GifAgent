@@ -10,18 +10,34 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlencode
 
 import gradio as gr
 import httpx
-from PIL import Image
 
+from app.ui.api_client import API_BASE
 from app.ui.components.common import _format_api_error
-from app.ui.preview_paths import preview_path as safe_preview_path
+from app.ui.preview_paths import candidate_thumbnail, preview_path as safe_preview_path
+from app.ui.review_actions import (
+    REVIEW_SHORTCUTS_JS as REVIEW_SHORTCUTS_JS,
+    REPLAYED_RATING,
+    bind_folder_loader,
+    bind_gallery_selection,
+    bind_review_action,
+    post_review,
+    refresh_after_undo,
+    retain_previous_folder,
+    with_gallery_stamp,
+)
+from app.ui.review_display import (
+    _folder_label,
+    _safe_float,
+    next_reviewable_folder as next_reviewable_folder,
+)
 
-API_BASE = "http://127.0.0.1:8000"
-PAGE_SIZE = 12
+PAGE_SIZE = 0  # Zero requests every matching GIF in the selected folder.
 THUMB_DIR = "data/thumbs/candidates"
-STATIC_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+STATIC_IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 DEFAULT_SAMPLE_ROOT = os.path.abspath(os.path.join("data", "exports", "adaptive_test"))
 RATING_STATUS = {
     "like": "liked",
@@ -36,31 +52,16 @@ RATING_STATUS = {
 # ---------------------------------------------------------------------------
 
 
-def _safe_float(value, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+def _source_review_links(candidate_id: str | None) -> str:
+    query = "?" + urlencode({"candidate_id": candidate_id.strip()}) if candidate_id and candidate_id.strip() else ""
+    return (
+        f"[原片精调与补标]({API_BASE}/clip-editor{query})　·　"
+        f"[用这条收藏找相似片段]({API_BASE}/favorite-search{query})"
+    )
 
 
 def _ensure_candidate_thumbnail(candidate_id: str, artifact_path: str) -> str | None:
-    if not candidate_id or not artifact_path or not os.path.exists(artifact_path):
-        return None
-
-    thumb_path = os.path.join(THUMB_DIR, f"{candidate_id}.jpg")
-    if os.path.exists(thumb_path):
-        return thumb_path
-
-    try:
-        os.makedirs(THUMB_DIR, exist_ok=True)
-        with Image.open(artifact_path) as img:
-            img.seek(0)
-            frame = img.convert("RGB")
-            frame.thumbnail((360, 240), Image.Resampling.LANCZOS)
-            frame.save(thumb_path, "JPEG", quality=82, optimize=True)
-        return thumb_path
-    except Exception:
-        return None
+    return candidate_thumbnail(candidate_id, artifact_path, THUMB_DIR)
 
 
 def _candidate_display_path(candidate: dict) -> str:
@@ -81,10 +82,10 @@ def _candidate_display_path(candidate: dict) -> str:
 
 
 def _candidate_gallery(candidates: list[dict]) -> list[tuple[str, str]]:
-    """Render a page from already-loaded candidate rows.
+    """Render the review queue from already-loaded candidate rows.
 
     Rating normally removes or updates one row locally. Re-rendering this small
-    in-memory page avoids the expensive API round-trip that used to happen
+    in-memory queue avoids the expensive API round-trip that used to happen
     after every rating while retaining the existing thumbnail cache behavior.
     """
     gallery = []
@@ -101,22 +102,7 @@ def _candidate_gallery(candidates: list[dict]) -> list[tuple[str, str]]:
     return gallery
 
 
-def _folder_label(folder: dict) -> str:
-    relative = folder.get("relative_folder") or "."
-    depth = 0 if relative == "." else relative.count("/") + 1
-    indent = "  " * max(0, depth - 1)
-    missing = folder.get("missing_count") or 0
-    unmaterialized = folder.get("unmaterialized_count") or 0
-    details = []
-    if unmaterialized:
-        details.append(f"{unmaterialized} new")
-    if missing:
-        details.append(f"{missing} missing")
-    suffix = f", {', '.join(details)}" if details else ""
-    return f"{indent}{relative} ({folder.get('count', 0)}{suffix})"
-
-
-def load_folder_choices(root_dir: str):
+def load_folder_choices(root_dir: str, previous_folders: list[dict] | None = None):
     if not root_dir or not root_dir.strip():
         return gr.update(choices=[], value=None), "Select a data folder first.", [], 0
 
@@ -124,26 +110,28 @@ def load_folder_choices(root_dir: str):
         resp = httpx.get(
             f"{API_BASE}/api/candidates/folders",
             params={"root": root_dir.strip(), "status": "all"},
-            timeout=60,
+            timeout=180,
         )
         if resp.status_code != 200:
             return (
-                gr.update(choices=[], value=None),
+                gr.update(),
                 f"Folder error: {_format_api_error(resp)}",
-                [],
-                0,
+                previous_folders or [],
+                None,
             )
 
         data = resp.json()
         folders = data.get("folders", [])
         reviewable = [
             folder for folder in folders
-            if (folder.get("status_counts", {}).get("candidate", 0) > 0
-                or folder.get("unmaterialized_count", 0) > 0)
+            if not folder.get("missing_only")
+            and (folder.get("status_counts", {}).get("candidate", 0) > 0
+                 or folder.get("unmaterialized_count", 0) > 0)
         ]
         fully_rated = len(folders) - len(reviewable)
         local_rated = [
-            folder for folder in folders if not folder.get("duplicate_of_rated")
+            folder for folder in folders
+            if not folder.get("duplicate_of_rated") and not folder.get("missing_only")
         ]
         shown = reviewable or local_rated
         choices = [(_folder_label(folder), folder["folder"]) for folder in shown]
@@ -175,7 +163,8 @@ def load_folder_choices(root_dir: str):
             len(reviewable),
         )
     except Exception as e:
-        return gr.update(choices=[], value=None), f"Folder error: {e}", [], 0
+        detail = str(e) or type(e).__name__
+        return gr.update(), f"Folder error: {detail}. Retry Load Folders.", previous_folders or [], None
 
 
 def load_candidates(
@@ -215,24 +204,6 @@ RATING_ICON = {
 }
 
 
-def _build_candidate_gallery(candidates: list[dict]) -> tuple[list, list[dict]]:
-    """Build gallery tuples and page items with the shared path/label logic."""
-    gallery = []
-    page_items = []
-    for candidate in candidates:
-        path = _candidate_display_path(candidate)
-        cid = candidate.get("candidate_id", "")
-        status = candidate.get("status", "candidate")
-        icon = RATING_ICON.get(status, "?")
-        start_s = _safe_float(candidate.get("start_sec"), 0.0)
-        end_s = _safe_float(candidate.get("end_sec"), 0.0)
-        label = f"{icon} [{status}] {start_s:.0f}s-{end_s:.0f}s | {cid[:16]}"
-        if path:
-            gallery.append((path, label))
-        page_items.append(candidate)
-    return gallery, page_items
-
-
 def load_candidate_page(
     page: int,
     page_size: int = PAGE_SIZE,
@@ -242,12 +213,14 @@ def load_candidate_page(
     if not folder:
         return [], "Choose a data folder to review.", gr.update(value=0, maximum=1), []
 
+    if page_size == 0:
+        page = 0
     candidates, meta = load_candidates(page, page_size, filter_status, folder)
     if meta.get("error"):
         return [], f"Error: {meta['error']}", gr.update(value=0, maximum=1), []
 
     total = int(meta.get("total", len(candidates)))
-    total_pages = max(1, (total + page_size - 1) // page_size)
+    total_pages = max(1, (total + page_size - 1) // page_size) if page_size else 1
     page = max(0, min(page, total_pages - 1))
 
     expected_offset = page * page_size
@@ -266,8 +239,9 @@ def load_candidate_page(
     gallery = _candidate_gallery(page_items)
 
     folder_name = os.path.basename(folder.rstrip("\\/")) or folder
+    page_label = f"Page {page + 1}/{total_pages} | " if page_size else ""
     info = (
-        f"Folder: {folder_name} | Page {page + 1}/{total_pages} | "
+        f"Folder: {folder_name} | {page_label}"
         f"{counts_str} | Showing: {total}"
     )
     slider_update = gr.update(value=page, maximum=max(1, total_pages - 1))
@@ -287,14 +261,11 @@ def _next_preview_path(item: dict | None, page_items: list[dict]) -> str | None:
     if not item or not page_items:
         return None
     candidate_id = item.get("candidate_id")
-    try:
-        index = next(
-            index for index, page_item in enumerate(page_items)
-            if page_item.get("candidate_id") == candidate_id
-        )
-    except StopIteration:
-        return None
-    if index + 1 >= len(page_items):
+    index = next(
+        (i for i, row in enumerate(page_items) if row.get("candidate_id") == candidate_id),
+        None,
+    )
+    if index is None or index + 1 >= len(page_items):
         return None
     next_item = page_items[index + 1]
     return safe_preview_path(next_item.get("artifact_path") or next_item.get("display_path"))
@@ -340,88 +311,48 @@ def load_folder_page(folder: str | None, filter_status: str = "candidate"):
     return gallery, info, page_update, page_items, *select_first_candidate_with_next(page_items)
 
 
-def next_reviewable_folder(
-    previous_folders: list[dict],
-    refreshed_folders: list[dict],
-    current_folder: str | None,
-) -> str | None:
-    """Choose the next remaining folder in the loaded order, wrapping if needed."""
-    remaining = {folder.get("folder") for folder in refreshed_folders if folder.get("folder")}
-    if not remaining:
-        return None
-
-    previous_paths = [folder.get("folder") for folder in previous_folders if folder.get("folder")]
-    try:
-        current_index = previous_paths.index(current_folder)
-    except ValueError:
-        current_index = -1
-
-    ordered_paths = previous_paths[current_index + 1:] + previous_paths[:current_index + 1]
-    for path in ordered_paths:
-        if path in remaining and path != current_folder:
-            return path
-    for folder in refreshed_folders:
-        path = folder.get("folder")
-        if path in remaining and path != current_folder:
-            return path
-    return None
-
-
-def rate_candidate(candidate_id: str, rating: str, note: str = "", expected_artifact_path: str = ""):
+def rate_candidate(
+    candidate_id: str, rating: str, note: str = "", expected_artifact_path: str = "",
+    *, idempotency_key: str | None = None,
+):
     if not candidate_id or not candidate_id.strip():
         return "Error: No candidate selected"
-    try:
-        cid = candidate_id.strip()
-        payload = {"rating": rating, "note": note}
-        if expected_artifact_path:
-            payload["expected_artifact_path"] = expected_artifact_path
-        resp = httpx.post(
-            f"{API_BASE}/api/candidates/{cid}/feedback",
-            json=payload,
-            timeout=10,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            return f"Rated: {data['status']}"
-        return f"Error: {resp.status_code} - {_format_api_error(resp)}"
-    except Exception as e:
-        return f"Error: {e}"
+    payload = {"rating": rating, "note": note}
+    if expected_artifact_path:
+        payload["expected_artifact_path"] = expected_artifact_path
+    return post_review(
+        f"{API_BASE}/api/candidates/{candidate_id.strip()}/feedback",
+        payload, idempotency_key=idempotency_key,
+    )
 
 
-def favorite_candidate(candidate_id: str, expected_artifact_path: str = ""):
+def favorite_candidate(
+    candidate_id: str, expected_artifact_path: str = "", *, idempotency_key: str | None = None,
+):
     if not candidate_id or not candidate_id.strip():
         return "Error: No candidate selected"
-    try:
-        payload = {}
-        if expected_artifact_path:
-            payload["expected_artifact_path"] = expected_artifact_path
-        resp = httpx.post(
-            f"{API_BASE}/api/candidates/{candidate_id.strip()}/favorite",
-            json=payload,
-            timeout=10,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            return f"Rated: {data['status']}"
-        return f"Error: {resp.status_code} - {_format_api_error(resp)}"
-    except Exception as e:
-        return f"Error: {e}"
+    payload = {"expected_artifact_path": expected_artifact_path} if expected_artifact_path else {}
+    return post_review(
+        f"{API_BASE}/api/candidates/{candidate_id.strip()}/favorite",
+        payload, idempotency_key=idempotency_key,
+    )
 
 
-def undo_last_action():
-    try:
-        resp = httpx.post(f"{API_BASE}/api/candidates/undo-last", json={}, timeout=10)
-        if resp.status_code == 200:
-            return f"Undo: {resp.json().get('status', 'unknown')}"
-        return f"Error: {resp.status_code} - {_format_api_error(resp)}"
-    except Exception as e:
-        return f"Error: {e}"
+def undo_last_action(*, idempotency_key: str | None = None):
+    return post_review(
+        f"{API_BASE}/api/candidates/undo-last", {}, idempotency_key=idempotency_key, undo=True,
+    )
 
 
-def submit_review_action(candidate_id: str, action: str, note: str = "", expected_artifact_path: str = ""):
+def submit_review_action(
+    candidate_id: str, action: str, note: str = "", expected_artifact_path: str = "",
+    *, idempotency_key: str | None = None,
+):
+    # Older callbacks only accept positional arguments when there is no receipt.
+    kwargs = {} if idempotency_key is None else {"idempotency_key": idempotency_key}
     if action == "favorite":
-        return favorite_candidate(candidate_id, expected_artifact_path)
-    return rate_candidate(candidate_id, action, note, expected_artifact_path)
+        return favorite_candidate(candidate_id, expected_artifact_path, **kwargs)
+    return rate_candidate(candidate_id, action, note, expected_artifact_path, **kwargs)
 
 
 def _keep_after_local_rating(rating: str, filter_status: str) -> bool:
@@ -448,7 +379,7 @@ def _apply_local_rating(
     selected_index = next(
         (
             index for index, item in enumerate(page_items)
-            if item.get("candidate_id") == candidate_id
+            if isinstance(item, dict) and item.get("candidate_id") == candidate_id
         ),
         None,
     )
@@ -456,9 +387,12 @@ def _apply_local_rating(
         return page_items, None
 
     updated_item = dict(page_items[selected_index])
-    updated_item["status"] = RATING_STATUS.get(rating, updated_item.get("status", "candidate"))
+    # Ordinary feedback does not remove a favorite. Match the effective status
+    # from the folder endpoint until an undo or explicit removal reloads it.
+    effective = "favorite" if updated_item.get("status") == "favorited" else rating
+    updated_item["status"] = RATING_STATUS.get(effective, updated_item.get("status", "candidate"))
 
-    if _keep_after_local_rating(rating, filter_status):
+    if _keep_after_local_rating(effective, filter_status):
         remaining = list(page_items)
         remaining[selected_index] = updated_item
         next_index = selected_index + 1
@@ -485,7 +419,7 @@ def _folder_paths_match(left: str | None, right: str | None) -> bool:
 
 def _local_queue_info(folder: str | None, page: int, remaining: int) -> str:
     folder_name = os.path.basename((folder or "").rstrip("\\/")) or folder or "?"
-    return f"Folder: {folder_name} | Page {int(page) + 1} | Local queue remaining: {remaining}"
+    return f"Folder: {folder_name} | Local queue remaining: {remaining}"
 
 
 def rate_and_advance(
@@ -501,6 +435,8 @@ def rate_and_advance(
     page_items: list[dict] | None = None,
     *,
     page_items_state: list[dict] | None = None,
+    idempotency_key: str | None = None,
+    refresh_queue: bool = False,
     _submit_action=None,
     _load_page=None,
     _load_folders=None,
@@ -509,33 +445,40 @@ def rate_and_advance(
 
     When ``page_items`` / ``page_items_state`` is a valid list containing the
     rated candidate, the current page is updated locally and the successor is
-    selected without a server reload.  The API is consulted again only when
-    this local queue becomes empty.
+    selected without a server reload. Replay, uncertain writes and an empty
+    queue require a fresh read.
     """
-    submit_action = _submit_action or submit_review_action
     load_page = _load_page or load_candidate_page
     load_folders = _load_folders or load_folder_choices
 
-    result = submit_action(candidate_id, rating, note, expected_artifact_path)
+    if _submit_action is not None:
+        result = _submit_action(candidate_id, rating, note, expected_artifact_path)
+    else:
+        result = submit_review_action(
+            candidate_id, rating, note, expected_artifact_path, idempotency_key=idempotency_key,
+        )
     if not result.startswith("Rated:"):
+        if idempotency_key:
+            # A newer selection may be visible by the time this POST fails.
+            # Leave its ID, preview, expected path and queue together.
+            return result, *(gr.skip() for _ in range(12))
+        preview = safe_preview_path(expected_artifact_path) or None
         return (
             result, gr.update(), gr.update(), gr.update(), gr.update(),
-            candidate_id, "Rating failed; selection kept", safe_preview_path(expected_artifact_path) or None,
+            candidate_id, "Rating failed; selection kept", preview,
             expected_artifact_path, gr.update(), previous_folders, gr.update(), gr.update(),
         )
 
     # Keep the current page responsive. The rating has already been durably
-    # written by ``submit_action``; only the small in-memory page is changed
-    # here. The API is consulted again once this local queue is exhausted.
+    # written by ``submit_action``; only the in-memory queue is changed
+    # here if its previous receipt is still current.
     items = page_items_state if page_items_state is not None else page_items
-    if isinstance(items, list) and any(
-        isinstance(item, dict) and item.get("candidate_id") == candidate_id
-        for item in items
-    ):
+    # A replay confirms a past write. It may since have been corrected or undone.
+    if not refresh_queue and result != REPLAYED_RATING and isinstance(items, list):
         remaining_items, next_item = _apply_local_rating(
             items, candidate_id, rating, filter_status
         )
-        if remaining_items:
+        if next_item is not None:
             cid, label, preview, artifact_path = selection_values(next_item)
             return (
                 result,
@@ -558,23 +501,12 @@ def rate_and_advance(
         filter_status=filter_status,
         folder=folder,
     )
-    if isinstance(info, str) and info.startswith("Error:"):
-        cid, label, preview, artifact_path = select_first_candidate(page_items)
+    if page_items or (isinstance(info, str) and info.startswith("Error:")):
+        cid, label, preview, artifact_path, next_preview = select_first_candidate_with_next(page_items)
         return (
             result, gallery, info, page_update, page_items,
             cid, label, preview, artifact_path,
-            gr.update(value=folder), previous_folders,
-            _next_preview_path(page_items[0], page_items) if page_items else None,
-            gr.update(),
-        )
-    if page_items:
-        cid, label, preview, artifact_path = select_first_candidate(page_items)
-        return (
-            result, gallery, info, page_update, page_items,
-            cid, label, preview, artifact_path,
-            gr.update(value=folder), previous_folders,
-            _next_preview_path(page_items[0], page_items),
-            gr.update(),
+            gr.update(value=folder), previous_folders, next_preview, gr.update(),
         )
 
     folder_result = load_folders(root_dir)
@@ -583,6 +515,22 @@ def rate_and_advance(
     else:
         _folder_update, folder_info, refreshed_folders = folder_result
         remaining_folder_count = len(refreshed_folders)
+    if isinstance(folder_info, str) and folder_info.startswith("Folder error:"):
+        return (
+            result, gallery, folder_info, page_update, page_items,
+            "", "Reload this folder to continue.", None, "",
+            gr.update(value=folder), previous_folders, None, None,
+        )
+    if remaining_folder_count == 0:
+        # The workbench may still list fully reviewed folders for re-review.
+        choices = [(_folder_label(row), row["folder"]) for row in refreshed_folders]
+        selected = folder if any(value == folder for _, value in choices) else None
+        return (
+            result, [], folder_info, page_update, [],
+            "", "All reviewable folders are complete.", None, "",
+            gr.update(choices=retain_previous_folder(choices, folder), value=selected),
+            refreshed_folders, None, 0,
+        )
     current_still_reviewable = any(
         _folder_paths_match(item.get("folder"), folder) for item in refreshed_folders
     )
@@ -609,18 +557,18 @@ def rate_and_advance(
         )
     next_folder = next_reviewable_folder(previous_folders, refreshed_folders, folder)
     folder_choices = [(_folder_label(item), item["folder"]) for item in refreshed_folders]
+    folder_choices = retain_previous_folder(folder_choices, folder)
     if next_folder:
         gallery, next_info, page_update, page_items = load_page(
             0, filter_status=filter_status, folder=next_folder
         )
-        cid, label, preview, artifact_path = select_first_candidate(page_items)
+        cid, label, preview, artifact_path, next_preview = select_first_candidate_with_next(page_items)
         return (
             result, gallery, f"Auto-advanced to next folder. {next_info}",
             page_update, page_items,
             cid, label, preview, artifact_path,
             gr.update(choices=folder_choices, value=next_folder), refreshed_folders,
-            _next_preview_path(page_items[0], page_items) if page_items else None,
-            remaining_folder_count,
+            next_preview, remaining_folder_count,
         )
 
     return (
@@ -631,14 +579,15 @@ def rate_and_advance(
     )
 
 
-def undo_and_refresh(page: int, filter_status: str, folder: str | None):
-    result = undo_last_action()
-    if result != "Undo: undone":
-        return result, gr.update(), gr.update(), gr.update(), gr.update(), "", "", None, "", gr.update()
-    gallery, info, page_update, page_items = load_candidate_page(
-        int(page), filter_status=filter_status, folder=folder
+def undo_and_refresh(
+    page: int, filter_status: str, folder: str | None, root_dir: str | None = None,
+    *, idempotency_key: str | None = None,
+):
+    return refresh_after_undo(
+        undo_last_action(idempotency_key=idempotency_key), page, filter_status, folder, root_dir,
+        load_choices=load_folder_choices, load_page=load_candidate_page,
+        select_first=select_first_candidate_with_next, workbench=True,
     )
-    return result, gallery, info, page_update, page_items, *select_first_candidate_with_next(page_items)
 
 
 # ---------------------------------------------------------------------------
@@ -685,35 +634,6 @@ REVIEW_LAYOUT_CSS = """
 }
 """
 
-REVIEW_SHORTCUTS_JS = """
-(() => {
-    const buttonByKey = {
-        '1': 'like-btn',
-        '2': 'neutral-btn',
-        '3': 'dislike-btn',
-        '4': 'favorite-btn',
-    };
-    document.addEventListener('keydown', (event) => {
-        const active = document.activeElement;
-        if (['INPUT', 'TEXTAREA', 'SELECT'].includes(active?.tagName) || active?.isContentEditable) return;
-        if (event.ctrlKey && event.key.toLowerCase() === 'z') {
-            const undoButton = document.querySelector('#undo-btn button') || document.querySelector('#undo-btn');
-            if (undoButton) {
-                event.preventDefault();
-                undoButton.click();
-            }
-            return;
-        }
-        const elemId = buttonByKey[event.key];
-        if (!elemId) return;
-        const button = document.querySelector(`#${elemId} button`) || document.querySelector(`#${elemId}`);
-        if (!button) return;
-        event.preventDefault();
-        button.click();
-    });
-})();
-"""
-
 
 # ---------------------------------------------------------------------------
 # Tab builder
@@ -747,7 +667,7 @@ def build_review_tab() -> dict:
                     scale=4,
                 )
                 remaining_folder_count = gr.Number(
-                    value=0,
+                    value=None,
                     label="Remaining folders",
                     precision=0,
                     minimum=0,
@@ -756,19 +676,22 @@ def build_review_tab() -> dict:
                 )
             gallery = gr.Gallery(
                 label="Candidate GIFs - liked | disliked | unrated - click to select",
-                columns=None, object_fit="contain", allow_preview=True,
+                columns=None, object_fit="contain", allow_preview=False,
                 elem_id="candidate-gallery",
                 elem_classes=["ga-review-gallery"])
             with gr.Row():
                 filter_dropdown = gr.Dropdown(
                     choices=["candidate", "favorited", "all", "liked", "disliked", "neutral", "rejected"],
                     value="candidate", label="Filter by status")
-                page_slider = gr.Slider(minimum=0, maximum=1, value=0, step=1, label="Page")
+                page_slider = gr.Slider(minimum=0, maximum=1, value=0, step=1, label="Page", visible=False)
 
         with gr.Column(scale=3, elem_classes=["ga-review-controls"]):
             gr.Markdown("## Rate")
             selected_label = gr.Textbox(label="Selected", interactive=False)
             candidate_id_input = gr.Textbox(label="Candidate ID", placeholder="Click GIF to select...")
+            source_links = gr.Markdown(_source_review_links(None))
+            candidate_id_input.change(_source_review_links, candidate_id_input, source_links,
+                                      queue=False, show_progress="hidden")
             selected_preview = gr.Image(
                 label="Selected GIF",
                 interactive=False,
@@ -799,107 +722,72 @@ def build_review_tab() -> dict:
     info_text = gr.Markdown("")
     page_items_state = gr.State([])
     folder_choices_state = gr.State([])
-    selected_artifact_path_state = gr.State("")
+    # Return the displayed ID and expected path in the same browser response.
+    # Server-side state alone can advance to the next file before the UI does.
+    selected_artifact_path_state = gr.Textbox(value="", visible=False, interactive=False)
     status_timer = gr.Timer(10)
 
     # ---- Event wiring ----
 
-    def clear_review_message():
-        return [], gr.update(), gr.update(value=0, maximum=1), [], "", "", None, "", None
+    stamp = gr.Textbox(value="", visible=False, interactive=False)
+    selection_outputs = [
+        candidate_id_input, selected_label, selected_preview,
+        selected_artifact_path_state, next_preview_preload,
+    ]
+    page_outputs = [gallery, info_text, page_slider, page_items_state, *selection_outputs, stamp]
 
-    load_folders_btn.click(
-        fn=load_folder_choices,
-        inputs=[review_root_input],
-        outputs=[folder_dropdown, info_text, folder_choices_state, remaining_folder_count],
-    ).then(
-        fn=clear_review_message,
-        outputs=[
-            gallery, info_text, page_slider, page_items_state,
-            candidate_id_input, selected_label, selected_preview,
-            selected_artifact_path_state, next_preview_preload,
-        ],
+    bind_folder_loader(
+        load_folders_btn, load_folder_choices, load_folder_page,
+        [review_root_input, filter_dropdown, folder_choices_state],
+        [folder_dropdown, folder_choices_state, remaining_folder_count], page_outputs,
     )
 
     page_slider.change(
-        fn=refresh_page,
-        inputs=[page_slider, filter_dropdown, folder_dropdown],
-        outputs=[
-            gallery, info_text, page_slider, page_items_state,
-            candidate_id_input, selected_label, selected_preview,
-            selected_artifact_path_state, next_preview_preload,
-        ],
+        fn=with_gallery_stamp(refresh_page),
+        inputs=[page_slider, filter_dropdown, folder_dropdown], outputs=page_outputs,
     )
-
     filter_dropdown.change(
-        fn=lambda f, folder: refresh_page(0, f, folder),
-        inputs=[filter_dropdown, folder_dropdown],
-        outputs=[
-            gallery, info_text, page_slider, page_items_state,
-            candidate_id_input, selected_label, selected_preview,
-            selected_artifact_path_state, next_preview_preload,
-        ],
+        fn=with_gallery_stamp(lambda f, folder: refresh_page(0, f, folder)),
+        inputs=[filter_dropdown, folder_dropdown], outputs=page_outputs,
     )
-
-    folder_dropdown.change(
-        fn=lambda folder, f: load_folder_page(folder, f),
-        inputs=[folder_dropdown, filter_dropdown],
-        outputs=[
-            gallery, info_text, page_slider, page_items_state,
-            candidate_id_input, selected_label, selected_preview,
-            selected_artifact_path_state, next_preview_preload,
-        ],
+    folder_dropdown.input(
+        fn=with_gallery_stamp(lambda folder, f: load_folder_page(folder, f)),
+        inputs=[folder_dropdown, filter_dropdown], outputs=page_outputs,
     )
+    bind_gallery_selection(gallery, select_candidate, page_items_state, stamp, selection_outputs)
 
-    gallery.select(
-        fn=select_candidate,
-        inputs=[page_items_state],
-        outputs=[
-            candidate_id_input, selected_label, selected_preview,
-            selected_artifact_path_state, next_preview_preload,
-        ],
-    )
-
-    undo_btn.click(
-        fn=undo_and_refresh,
-        inputs=[page_slider, filter_dropdown, folder_dropdown],
+    receipt = gr.Textbox(value="", visible=False, interactive=False)
+    queue_receipt = gr.State(value="")
+    bind_review_action(
+        undo_btn, "undo", undo_and_refresh, receipt, stamp,
+        queue_receipt=queue_receipt,
+        inputs=[page_slider, filter_dropdown, folder_dropdown, review_root_input],
         outputs=[
             feedback_output, gallery, info_text, page_slider,
             page_items_state, candidate_id_input, selected_label,
             selected_preview, selected_artifact_path_state, next_preview_preload,
+            folder_dropdown, folder_choices_state, remaining_folder_count,
         ],
     )
-
-    _wire_rating_button(like_btn, "like", candidate_id_input, note_input,
-                        selected_artifact_path_state, page_slider, filter_dropdown,
-                        folder_dropdown, review_root_input, folder_choices_state,
-                        feedback_output, gallery, info_text, page_slider,
-                        page_items_state, selected_label, selected_preview,
-                        selected_artifact_path_state, folder_dropdown, folder_choices_state,
-                        next_preview_preload, remaining_folder_count)
-
-    _wire_rating_button(neutral_btn, "neutral", candidate_id_input, note_input,
-                        selected_artifact_path_state, page_slider, filter_dropdown,
-                        folder_dropdown, review_root_input, folder_choices_state,
-                        feedback_output, gallery, info_text, page_slider,
-                        page_items_state, selected_label, selected_preview,
-                        selected_artifact_path_state, folder_dropdown, folder_choices_state,
-                        next_preview_preload, remaining_folder_count)
-
-    _wire_rating_button(dislike_btn, "dislike", candidate_id_input, note_input,
-                        selected_artifact_path_state, page_slider, filter_dropdown,
-                        folder_dropdown, review_root_input, folder_choices_state,
-                        feedback_output, gallery, info_text, page_slider,
-                        page_items_state, selected_label, selected_preview,
-                        selected_artifact_path_state, folder_dropdown, folder_choices_state,
-                        next_preview_preload, remaining_folder_count)
-
-    _wire_rating_button(skip_btn, "favorite", candidate_id_input, note_input,
-                        selected_artifact_path_state, page_slider, filter_dropdown,
-                        folder_dropdown, review_root_input, folder_choices_state,
-                        feedback_output, gallery, info_text, page_slider,
-                        page_items_state, selected_label, selected_preview,
-                        selected_artifact_path_state, folder_dropdown, folder_choices_state,
-                        next_preview_preload, remaining_folder_count)
+    for button, action in (
+        (like_btn, "like"), (neutral_btn, "neutral"),
+        (dislike_btn, "dislike"), (skip_btn, "favorite"),
+    ):
+        bind_review_action(
+            button, action, rate_and_advance, receipt, stamp,
+            queue_receipt=queue_receipt,
+            inputs=[
+                candidate_id_input, note_input, selected_artifact_path_state,
+                page_slider, filter_dropdown, folder_dropdown, review_root_input,
+                folder_choices_state, page_items_state,
+            ],
+            outputs=[
+                feedback_output, gallery, info_text, page_slider,
+                page_items_state, candidate_id_input, selected_label,
+                selected_preview, selected_artifact_path_state, folder_dropdown,
+                folder_choices_state, next_preview_preload, remaining_folder_count,
+            ],
+        )
 
     return {
         "gallery": gallery,
@@ -926,35 +814,3 @@ def build_review_tab() -> dict:
         "selected_artifact_path_state": selected_artifact_path_state,
         "status_timer": status_timer,
     }
-
-
-def _wire_rating_button(
-    btn, rating, candidate_id_input, note_input,
-    artifact_state, page_slider, filter_dropdown,
-    folder_dropdown, root_input, folder_choices_state,
-    feedback_output, gallery, info_text, page_slider_out,
-    page_items_state, selected_label, selected_preview,
-    selected_artifact_path_state, folder_dropdown_out, folder_choices_out,
-    next_preview_preload, remaining_folder_count,
-):
-    """Wire a rating button's click event with ``rate_and_advance``."""
-    btn.click(
-        fn=lambda c, n, ep, p, f, folder, root, folders, items: rate_and_advance(
-            c, rating, n, ep, p, f, folder, root, folders, items,
-        ),
-        inputs=[
-            candidate_id_input, note_input, artifact_state,
-            page_slider, filter_dropdown, folder_dropdown,
-            root_input, folder_choices_state, page_items_state,
-        ],
-        outputs=[
-            feedback_output, gallery, info_text, page_slider_out,
-            page_items_state, candidate_id_input, selected_label,
-            selected_preview, selected_artifact_path_state,
-            folder_dropdown_out, folder_choices_out, next_preview_preload,
-            remaining_folder_count,
-        ],
-        concurrency_limit=1,
-        concurrency_id="candidate-rating",
-        trigger_mode="once",
-    )

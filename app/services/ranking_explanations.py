@@ -17,6 +17,7 @@ Both functions answer "what went into it" without claiming causality.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
@@ -24,6 +25,7 @@ from typing import Literal, TypedDict
 import numpy as np
 
 from app.services.preference_types import RerankerScoreBreakdown
+from app.services.review_vectors import CLIP_FIELDS, CLIP_JOIN, review_clip
 
 
 # ===================================================================
@@ -300,50 +302,53 @@ def _find_nearest_positive_ids(
     unavailable.
     """
     row = conn.execute(
-        "SELECT event_watermark FROM preference_profile_builds WHERE profile_version = ?",
+        """SELECT event_watermark, embedding_model, embedding_dim, config_json
+           FROM preference_profile_builds WHERE profile_version=? AND status='completed'""",
         (profile_version,),
     ).fetchone()
-    if row is None:
+    if row is None or candidate_vector.size != row["embedding_dim"]:
         return []
 
-    watermark: str = row["event_watermark"]
-
-    # Collect positive candidate IDs up to the watermark.
-    rows = conn.execute(
-        """SELECT DISTINCT e.target_id
-           FROM preference_events e
-           WHERE e.target_type = 'candidate_gif'
-             AND e.rating IN ('like', 'favorite')
-             AND e.undone_at IS NULL
-             AND e.created_at <= ?
-             AND e.target_id != ?
-           ORDER BY e.target_id""",
-        (watermark, exclude_candidate_id),
-    ).fetchall()
-
-    positive_ids = [r["target_id"] for r in rows]
-    if not positive_ids:
+    try:
+        config = json.loads(row["config_json"] or "{}")
+    except (TypeError, ValueError, RecursionError):
         return []
+    sources = config.get("exclude_source_videos", []) if isinstance(config, dict) else None
+    if not isinstance(sources, list) or not all(isinstance(s, str) for s in sources):
+        return []
+    excluded = set(sources)
 
-    # Fetch vectors for these candidates.
-    placeholders = ",".join(["?"] * len(positive_ids))
+    # As in load_latest_scoring_events, choose the newest effective event per
+    # target before checking its rating. Do not resurrect a superseded like.
     vector_rows = conn.execute(
-        f"""SELECT cv.candidate_id, cv.vector_blob
-             FROM candidate_vectors cv
-             WHERE cv.candidate_id IN ({placeholders})
-               AND cv.vector_type = 'clip'""",
-        positive_ids,
-    ).fetchall()
-
-    if not vector_rows:
-        return []
+        f"""WITH latest AS (
+                SELECT e.target_id, e.source_video_sha256, e.rating,
+                       row_number() OVER (
+                           PARTITION BY e.target_id ORDER BY e.created_at DESC, e.event_id DESC
+                       ) AS position
+                FROM preference_events e
+                WHERE e.target_type='candidate_gif' AND e.target_id != ?
+                  AND e.undone_at IS NULL AND e.created_at <= ?
+                  AND e.event_id NOT IN (
+                      SELECT supersedes_event_id FROM preference_events
+                      WHERE supersedes_event_id IS NOT NULL
+                  )
+            )
+            SELECT {CLIP_FIELDS}, latest.source_video_sha256
+            FROM latest JOIN candidate_gifs c ON c.candidate_id=latest.target_id
+            {CLIP_JOIN}
+            WHERE latest.position=1 AND latest.rating IN ('like','favorite')
+            ORDER BY c.candidate_id""",
+        (exclude_candidate_id, row["event_watermark"], row["embedding_model"], row["embedding_dim"]),
+    )
 
     similarities: list[tuple[str, float]] = []
     for vr in vector_rows:
-        vec = np.frombuffer(vr["vector_blob"], dtype=np.float32)
-        norm = np.linalg.norm(vec)
-        if norm > 0:
-            vec = vec / norm
+        if vr["source_video_sha256"] in excluded:
+            continue
+        vec = review_clip(vr)
+        if vec is None:
+            continue
         sim = float(np.dot(candidate_vector, vec))
         similarities.append((vr["candidate_id"], sim))
 

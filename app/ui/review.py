@@ -3,7 +3,13 @@ import json
 import gradio as gr
 import httpx
 
-API_BASE = "http://127.0.0.1:8000"
+try:
+    from app.ui.api_client import API_BASE
+except ModuleNotFoundError as exc:
+    if __package__ or exc.name != "app":
+        raise
+    # Direct script invocation puts app/ui on the import path.
+    from api_client import API_BASE
 
 
 def load_next_for_review():

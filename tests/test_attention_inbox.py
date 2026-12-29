@@ -292,6 +292,18 @@ class TestAllFiveKinds:
             limit=100,
         )
 
+        from fastapi.routing import APIRoute
+        from app.main import app
+        from app.ui.tabs.today import API_BASE, _render_card
+
+        for item in items:
+            assert any(
+                isinstance(route, APIRoute) and "GET" in route.methods
+                and route.path_regex.fullmatch(item.action_target)
+                for route in app.routes
+            ), item.action_target
+            assert f'href="{API_BASE}{item.action_target}"' in _render_card(vars(item))
+
         kinds_found = {item.kind for item in items}
         assert kinds_found == {
             "task_failure",

@@ -25,7 +25,7 @@ from uuid import uuid4
 import numpy as np
 
 from app.services.library_search import LibrarySearchService
-from app.services.preference_memory import REQUIRED_EMBEDDING_DIM, REQUIRED_EMBEDDING_MODEL
+from app.services.workbench_reads import clip_vectors, id_batches
 from app.services.workbench_schema import (
     Collection,
     CollectionSpec,
@@ -127,9 +127,9 @@ def _write_pbf(path: Path, candidates: List[dict[str, Any]]) -> None:
 
     for c in candidates:
         cid_enc = c["candidate_id"].encode("utf-8")
-        score = c.get("score", 0.0) or 0.0
-        src_enc = (c.get("source_video_path", "") or "").encode("utf-8")
-        ts_enc = (c.get("created_at", "") or "").encode("utf-8")
+        score = c.get("score") or 0.0
+        src_enc = (c.get("source_video_path") or "").encode("utf-8")
+        ts_enc = (c.get("created_at") or "").encode("utf-8")
 
         buf.extend(struct.pack("<H", len(cid_enc)))
         buf.extend(cid_enc)
@@ -145,6 +145,14 @@ def _write_pbf(path: Path, candidates: List[dict[str, Any]]) -> None:
 # ===================================================================
 # Service
 # ===================================================================
+
+
+class CollectionConflict(ValueError):
+    """A refresh could not publish against its original version."""
+
+
+class CollectionNotFound(ValueError):
+    """The requested collection is no longer present."""
 
 
 class CollectionService:
@@ -219,9 +227,9 @@ class CollectionService:
         ).fetchone()
 
         if row is None:
-            raise ValueError(f"Collection {collection_id} not found")
+            raise CollectionNotFound(f"Collection {collection_id} not found")
         if row["frozen"]:
-            raise ValueError(f"Collection {collection_id} is frozen")
+            raise CollectionConflict(f"Collection {collection_id} is frozen")
 
         query_dict = json.loads(row["search_query_json"])
         query = _dict_to_query(query_dict)
@@ -261,19 +269,17 @@ class CollectionService:
 
         Raises ``ValueError`` if the collection does not exist.
         """
-        row = self.conn.execute(
-            "SELECT current_version FROM collections WHERE collection_id=?",
-            (collection_id,),
-        ).fetchone()
-        if row is None:
-            raise ValueError(f"Collection {collection_id} not found")
-
-        now = _now()
-        self.conn.execute(
-            "UPDATE collections SET frozen=1, updated_at=? WHERE collection_id=?",
-            (now, collection_id),
-        )
-        self.conn.commit()
+        with self.conn:
+            updated = self.conn.execute(
+                "UPDATE collections SET frozen=1, updated_at=? WHERE collection_id=?",
+                (_now(), collection_id),
+            )
+            if updated.rowcount != 1:
+                raise CollectionNotFound(f"Collection {collection_id} not found")
+            row = self.conn.execute(
+                "SELECT current_version FROM collections WHERE collection_id=?",
+                (collection_id,),
+            ).fetchone()
 
         # Return the latest version (or empty v0 placeholder)
         if row["current_version"] > 0:
@@ -319,9 +325,9 @@ class CollectionService:
         ).fetchone()
 
         if row is None:
-            raise ValueError(f"Collection {collection_id} not found")
+            raise CollectionNotFound(f"Collection {collection_id} not found")
         if row["current_version"] == 0 or row["version"] is None:
-            raise ValueError(
+            raise CollectionConflict(
                 f"Collection {collection_id} has no versions to export"
             )
 
@@ -336,14 +342,17 @@ class CollectionService:
         missing: List[str] = []
         existing: List[dict[str, Any]] = []
 
+        by_id: dict[str, sqlite3.Row] = {}
+        for placeholders, batch in id_batches(self.conn, candidate_ids):
+            rows = self.conn.execute(
+                f"""SELECT candidate_id, preview_path, source_video_path, start_sec,
+                           end_sec, created_at, final_score
+                    FROM candidate_gifs WHERE candidate_id IN ({placeholders})""",
+                batch,
+            )
+            by_id.update((row["candidate_id"], row) for row in rows)
         for cid in candidate_ids:
-            c_row = self.conn.execute(
-                """SELECT candidate_id, preview_path, source_video_path,
-                          start_sec, end_sec, created_at, final_score
-                   FROM candidate_gifs
-                   WHERE candidate_id=?""",
-                (cid,),
-            ).fetchone()
+            c_row = by_id.get(cid)
             if c_row is None:
                 missing.append(cid)
             else:
@@ -433,44 +442,29 @@ class CollectionService:
         if len(all_candidates) <= target_count:
             return all_candidates
 
-        # Load vectors for all candidates in batch
-        cid_to_vec: dict[str, np.ndarray] = {}
-        for cid, _ in all_candidates:
-            row = self.conn.execute(
-                """SELECT vector_blob FROM candidate_vectors
-                   WHERE candidate_id=?
-                     AND vector_type='clip'
-                     AND embedding_model=?
-                     AND embedding_dim=?""",
-                (cid, REQUIRED_EMBEDDING_MODEL, REQUIRED_EMBEDDING_DIM),
-            ).fetchone()
-            if row is not None:
-                cid_to_vec[cid] = np.frombuffer(row["vector_blob"], dtype=np.float32)
+        cid_to_vec = dict(clip_vectors(self.conn, [cid for cid, _ in all_candidates]))
 
         # Initial sort by search score descending
         all_candidates.sort(key=lambda x: -x[1])
 
         # Select highest-scored first
         selected: List[Tuple[str, float]] = [all_candidates[0]]
-        selected_ids: set[str] = {all_candidates[0][0]}
+        minimum: dict[str, float] = {}
         remaining: List[Tuple[str, float]] = list(all_candidates[1:])
 
         while len(selected) < target_count and remaining:
             best_idx = -1
             best_combined = -float("inf")
 
+            # Only the newest selection can lower a previously computed minimum.
+            # A missing vector contributes no distance until a real pair exists.
+            latest = cid_to_vec.get(selected[-1][0])
             for i, (cid_i, sc_i) in enumerate(remaining):
-                # Compute min cosine distance to any selected candidate
-                if cid_i in cid_to_vec and selected_ids:
-                    dists = [
-                        _cosine_distance(cid_to_vec[cid_i], cid_to_vec[sid])
-                        for sid in selected_ids
-                        if sid in cid_to_vec
-                    ]
-                    min_dist = min(dists) if dists else 0.0
-                else:
-                    min_dist = 0.0
-
+                vector = cid_to_vec.get(cid_i)
+                if vector is not None and latest is not None:
+                    distance = _cosine_distance(vector, latest)
+                    minimum[cid_i] = min(minimum.get(cid_i, distance), distance)
+                min_dist = minimum.get(cid_i, 0.0)
                 combined = (1.0 - diversity_weight) * sc_i + diversity_weight * min_dist
                 if combined > best_combined:
                     best_combined = combined
@@ -481,7 +475,6 @@ class CollectionService:
 
             cid, sc = remaining.pop(best_idx)
             selected.append((cid, sc))
-            selected_ids.add(cid)
 
         return selected
 
@@ -498,40 +491,39 @@ class CollectionService:
         new_version = current_version + 1
         now = _now()
 
-        # Determine the manifest hash from sorted IDs
         manifest_hash = _compute_manifest_hash(candidate_ids)
-
-        # Persist version row
-        self.conn.execute(
-            """INSERT INTO collection_versions
-               (collection_id, version, candidate_ids_json, scores_json,
-                manifest_hash, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (
-                collection_id,
-                new_version,
-                json.dumps(candidate_ids),
-                json.dumps(scores, default=str),
-                manifest_hash,
-                now,
-            ),
-        )
-
-        # Persist individual collection_items
-        for rank, cid in enumerate(candidate_ids):
+        # Search and ranking run without a write lock. Recheck the exact version
+        # at publication so a concurrent freeze or refresh wins deterministically.
+        self.conn.execute("SAVEPOINT publish_collection")
+        try:
+            updated = self.conn.execute(
+                """UPDATE collections SET current_version=?, updated_at=?
+                   WHERE collection_id=? AND current_version=? AND frozen=0""",
+                (new_version, now, collection_id, current_version),
+            )
+            if updated.rowcount != 1:
+                raise CollectionConflict(f"Collection {collection_id} was frozen or changed during refresh")
             self.conn.execute(
+                """INSERT INTO collection_versions
+                   (collection_id, version, candidate_ids_json, scores_json,
+                    manifest_hash, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (collection_id, new_version, json.dumps(candidate_ids), json.dumps(scores, default=str),
+                 manifest_hash, now),
+            )
+            self.conn.executemany(
                 """INSERT INTO collection_items
                    (collection_id, version, candidate_id, score, rank, created_at)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (collection_id, new_version, cid, scores.get(cid), rank, now),
+                ((collection_id, new_version, cid, scores.get(cid), rank, now)
+                 for rank, cid in enumerate(candidate_ids)),
             )
-
-        # Update collection's current_version
-        self.conn.execute(
-            "UPDATE collections SET current_version=?, updated_at=? WHERE collection_id=?",
-            (new_version, now, collection_id),
-        )
-        self.conn.commit()
+            self.conn.execute("RELEASE publish_collection")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK TO publish_collection")
+                self.conn.execute("RELEASE publish_collection")
+            raise
 
         return CollectionVersion(
             collection_id=collection_id,

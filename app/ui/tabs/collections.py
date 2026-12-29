@@ -10,27 +10,25 @@ version to a JSON manifest + PBF binary file.
 
 from __future__ import annotations
 
-from pathlib import Path
+from html import escape
+from typing import Any
 
 import gradio as gr
 import httpx
 
-API_BASE = "http://127.0.0.1:8000"
-
-
-def _fetch_collections() -> list[dict]:
-    """Call GET /api/workbench/collections."""
-    try:
-        resp = httpx.get(f"{API_BASE}/api/workbench/collections", timeout=15)
-        resp.raise_for_status()
-        return resp.json()
-    except Exception:
-        return []
+from app.ui.api_client import API_BASE
 
 
 def _list_collections_ui() -> str:
-    """Render the collection list as an HTML table."""
-    collections = _fetch_collections()
+    """Keep an unavailable library distinct from an empty one."""
+    try:
+        resp = httpx.get(f"{API_BASE}/api/workbench/collections", timeout=15)
+        resp.raise_for_status()
+        collections = resp.json()
+        if not isinstance(collections, list):
+            raise ValueError("Expected a list of collections")
+    except (httpx.HTTPError, ValueError) as exc:
+        return f"<p>Loading collections failed ({type(exc).__name__}). Use Refresh List to retry.</p>"
     if not collections:
         return (
             "<div style='color:#888; padding:8px;'>"
@@ -39,8 +37,8 @@ def _list_collections_ui() -> str:
 
     rows_html = ""
     for c in collections:
-        cid = c.get("collection_id", "")
-        name = c.get("name", "?")
+        cid = escape(c.get("collection_id", ""))
+        name = escape(c.get("name", "?"))
         ver = c.get("current_version", 0)
         frozen = c.get("frozen", False)
         target = c.get("target_count", 0)
@@ -49,7 +47,7 @@ def _list_collections_ui() -> str:
         rows_html += (
             f"<tr>"
             f"  <td style='padding:4px;'>{name}</td>"
-            f"  <td style='padding:4px;font-family:monospace;font-size:0.85em;'>{cid[:12]}...</td>"
+            f"  <td style='padding:4px;font-family:monospace;font-size:0.85em;overflow-wrap:anywhere;'>{cid}</td>"
             f"  <td style='padding:4px;'>{ver}</td>"
             f"  <td style='padding:4px;'>{status_icon}</td>"
             f"  <td style='padding:4px;'>{target}</td>"
@@ -78,36 +76,22 @@ def _create_collection(
     tags: str,
     target_count: int,
     diversity_weight: float,
-) -> tuple[str, str]:
-    """Call POST /api/workbench/collections.
-
-    Returns ``(status_message, updated_collection_list_html)``.
-    """
+) -> tuple[str, str, str | dict[str, Any]]:
+    """Create a collection, refresh the list and select it for the next action."""
     if not name.strip():
-        return "Error: Name is required.", _list_collections_ui()
-
-    payload = {
-        "name": name,
-        "query_text": query_text,
-        "tags": tags,
-        "target_count": target_count,
-        "diversity_weight": diversity_weight,
-    }
+        return "Error: Name is required.", _list_collections_ui(), gr.skip()
     try:
         resp = httpx.post(
             f"{API_BASE}/api/workbench/collections",
-            json=payload,
+            json={"name": name, "target_count": target_count},
+            params={"query_text": query_text, "tags": tags, "diversity_weight": diversity_weight},
             timeout=30,
         )
         resp.raise_for_status()
-        data = resp.json()
-        cid = data.get("collection_id", "?")
-        return (
-            f"Created collection '{name}' (ID: {cid[:12]}...).",
-            _list_collections_ui(),
-        )
-    except Exception as exc:
-        return f"Create failed: {exc}", _list_collections_ui()
+        cid = resp.json()["collection_id"]
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        return f"Create failed: {type(exc).__name__}", _list_collections_ui(), gr.skip()
+    return f"Created collection '{escape(name)}'.", _list_collections_ui(), cid
 
 
 def _do_refresh(cid: str) -> str:
@@ -119,6 +103,8 @@ def _do_refresh(cid: str) -> str:
             f"{API_BASE}/api/workbench/collections/{cid}/refresh",
             timeout=60,
         )
+        if resp.status_code == 409:
+            return "Refresh stopped. The collection was frozen or changed. Check the latest version."
         resp.raise_for_status()
         data = resp.json()
         ver = data.get("version", "?")
@@ -155,6 +141,8 @@ def _do_export(cid: str, output_dir: str) -> str:
             json={"output_dir": output_dir},
             timeout=60,
         )
+        if resp.status_code == 409:
+            return "No version to export. Refresh an unfrozen collection first."
         resp.raise_for_status()
         data = resp.json()
         manifest = data.get("manifest_path", "?")
@@ -168,7 +156,7 @@ def _do_export(cid: str, output_dir: str) -> str:
         return f"Export failed: {exc}"
 
 
-def _do_taste_map(cid: str) -> dict:
+def _do_taste_map(cid: str) -> dict[str, Any]:
     """Call POST /api/workbench/collections/{cid}/taste-map."""
     if not cid.strip():
         return {"error": "Collection ID is required."}
@@ -186,7 +174,7 @@ def _do_taste_map(cid: str) -> dict:
         return {"error": f"Taste map failed: {exc}"}
 
 
-def _do_narrative(cid: str, beats: str) -> dict:
+def _do_narrative(cid: str, beats: str) -> dict[str, Any]:
     """Call POST /api/workbench/collections/{cid}/narrative."""
     if not cid.strip():
         return {"error": "Collection ID is required."}
@@ -207,7 +195,7 @@ def _do_narrative(cid: str, beats: str) -> dict:
         return {"error": f"Narrative curation failed: {exc}"}
 
 
-def build_collections_tab(context) -> None:
+def build_collections_tab(context: object, *, app: gr.Blocks | None = None) -> None:
     """Build the Collections tab with creation, list, and action buttons."""
     gr.Markdown("## Smart Collections")
     gr.Markdown(
@@ -256,19 +244,15 @@ def build_collections_tab(context) -> None:
     gr.Markdown("---")
     gr.Markdown("### All Collections")
     collection_list_html = gr.HTML(
-        value=_list_collections_ui(),
+        value="Loading collections…",
         elem_classes=["ga-collections-table"],
     )
+    if app is not None:
+        app.load(fn=_list_collections_ui, outputs=[collection_list_html])
     refresh_list_btn = gr.Button("Refresh List", size="sm")
     refresh_list_btn.click(
         fn=_list_collections_ui,
         outputs=[collection_list_html],
-    )
-
-    create_btn.click(
-        fn=_create_collection,
-        inputs=[collection_name, query_text, tags, target_count, diversity_weight],
-        outputs=[create_status, collection_list_html],
     )
 
     # ── Actions section ─────────────────────────────────────────────────────
@@ -291,15 +275,21 @@ def build_collections_tab(context) -> None:
         export_btn = gr.Button("Export", variant="secondary", scale=1)
     action_status = gr.Markdown("")
 
+    create_btn.click(
+        fn=_create_collection,
+        inputs=[collection_name, query_text, tags, target_count, diversity_weight],
+        outputs=[create_status, collection_list_html, action_cid],
+    )
+
     refresh_btn.click(
-        fn=_do_refresh,
+        fn=lambda cid: (_do_refresh(cid), _list_collections_ui()),
         inputs=[action_cid],
-        outputs=[action_status],
+        outputs=[action_status, collection_list_html],
     )
     freeze_btn.click(
-        fn=_do_freeze,
+        fn=lambda cid: (_do_freeze(cid), _list_collections_ui()),
         inputs=[action_cid],
-        outputs=[action_status],
+        outputs=[action_status, collection_list_html],
     )
     export_btn.click(
         fn=_do_export,

@@ -8,20 +8,23 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 
-def _conn() -> sqlite3.Connection:
+def _conn(path: str | Path = ":memory:") -> sqlite3.Connection:
     from app.services.preference_schema import apply_preference_schema
 
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     apply_preference_schema(conn)
     return conn
@@ -100,13 +103,9 @@ def _insert_feedback(
     )
 
 
-def _build_published_profile(conn: sqlite3.Connection) -> str:
-    """Build and publish a profile with 40 candidates (30 like, 10 dislike).
-
-    Returns the profile_version string.
-    """
+def _seed_profile_feedback(conn: sqlite3.Connection) -> None:
+    """Seed enough feedback and vectors to pass the profile gates."""
     from app.services.preference_events import PreferenceEventService
-    from app.services.preference_memory import PreferenceMemoryService
 
     svc = PreferenceEventService(conn)
     videos = ["video-a", "video-b", "video-c"]
@@ -164,6 +163,12 @@ def _build_published_profile(conn: sqlite3.Connection) -> str:
 
     conn.commit()
 
+
+def _build_published_profile(conn: sqlite3.Connection) -> str:
+    """Build and publish a profile with 30 likes and 10 dislikes."""
+    from app.services.preference_memory import PreferenceMemoryService
+
+    _seed_profile_feedback(conn)
     memory = PreferenceMemoryService(conn)
     result = memory.build_profile(dry_run=False)
     assert result["status"] == "built", f"Build blocked: {result.get('gate_reasons')}"
@@ -277,6 +282,28 @@ class TestReviewQueue:
 
 
 class TestPairwise:
+    @pytest.fixture(autouse=True)
+    def _offline(self, monkeypatch):
+        from app.services import preference_events
+
+        self.enqueued = []
+        monkeypatch.setattr(
+            preference_events, "_best_effort_enqueue_learning",
+            lambda conn: self.enqueued.append(preference_events.load_latest_scoring_events(conn)),
+        )
+
+    @pytest.fixture
+    def pair_db(self, tmp_path, monkeypatch):
+        from app.routers import candidates as api
+
+        path = tmp_path / "pair.db"
+        with closing(_conn(path)) as conn:
+            for cid in ("A", "B"):
+                _insert_candidate(conn, cid, source_video_sha256="video-" + cid)
+                _insert_vector(conn, cid)
+            monkeypatch.setattr(api, "get_connection", lambda: conn)
+            yield conn, path
+
     def test_pairwise_creates_winner_and_comparative_event(self, monkeypatch):
         """Pairwise choice creates a like event for winner and dislike for loser."""
         from app.routers import candidates as candidates_router
@@ -286,6 +313,8 @@ class TestPairwise:
                           scenario_keys_json=json.dumps(["emotion:joy"]))
         _insert_candidate(conn, "cand-loser", source_video_sha256="video-b",
                           scenario_keys_json=json.dumps(["emotion:sad"]))
+        _insert_vector(conn, "cand-winner")
+        _insert_vector(conn, "cand-loser")
         monkeypatch.setattr(candidates_router, "get_connection", lambda: conn)
 
         result = candidates_router.pairwise(
@@ -310,6 +339,195 @@ class TestPairwise:
         ).fetchone()
         assert loser_event is not None
         assert loser_event["rating"] == "dislike"
+        assert conn.execute("SELECT COUNT(DISTINCT created_at) FROM preference_events").fetchone()[0] == 1
+        assert len(self.enqueued) == 1 and len(self.enqueued[0]) == 2
+
+    def test_same_candidate_is_rejected_before_feedback(self, pair_db):
+        from app.routers import candidates as api
+
+        conn, _ = pair_db
+        with pytest.raises(HTTPException) as exc:
+            api.pairwise(api.PairwiseRequest(winner_id="A", loser_id="A"))
+        assert exc.value.status_code == 400
+        assert conn.execute("SELECT COUNT(*) FROM preference_events").fetchone()[0] == 0
+        assert not self.enqueued
+
+    @pytest.mark.parametrize("failure", ["json", "shape", "insert", "status"])
+    def test_failure_keeps_both_candidates_unchanged(self, pair_db, failure, monkeypatch):
+        from app.routers import candidates as api
+        from app.services.preference_events import PreferenceEventService
+
+        conn, path = pair_db
+        vectors = []
+        monkeypatch.setattr(PreferenceEventService, "_best_effort_scoring_vector",
+                            lambda *args: vectors.append(args))
+        if failure in ("json", "shape"):
+            conn.execute("UPDATE candidate_gifs SET scenario_keys_json=? WHERE candidate_id='B'",
+                         ("broken" if failure == "json" else '{"not":"a list"}',))
+        elif failure == "insert":
+            conn.execute("""CREATE TRIGGER reject_loser BEFORE INSERT ON preference_events
+                            WHEN NEW.target_id='B' BEGIN SELECT RAISE(ABORT, 'refused'); END""")
+        else:
+            conn.execute("""CREATE TRIGGER ignore_loser BEFORE UPDATE ON candidate_gifs
+                            WHEN NEW.candidate_id='B' BEGIN SELECT RAISE(IGNORE); END""")
+        conn.commit()
+        error = HTTPException if failure in ("json", "shape") else sqlite3.IntegrityError
+        with pytest.raises(error):
+            api.pairwise(api.PairwiseRequest(winner_id="A", loser_id="B"))
+
+        assert not conn.in_transaction and not self.enqueued and not vectors
+        with closing(sqlite3.connect(path)) as reader:
+            assert reader.execute("SELECT COUNT(*) FROM preference_events").fetchone()[0] == 0
+            assert dict(reader.execute("SELECT candidate_id, status FROM candidate_gifs")) == {
+                "A": "candidate", "B": "candidate",
+            }
+
+    def test_opposite_vote_at_first_post_commit_hook_cannot_split_pair(self, pair_db, monkeypatch):
+        from app.routers import candidates as api
+        from app.services import preference_events
+
+        conn, path = pair_db
+        with closing(_conn(path)) as reader:
+            observed = []
+
+            def on_vector(service, target_type, target_id, rating):
+                assert not service.conn.in_transaction
+                observed.append(dict(reader.execute("SELECT candidate_id, status FROM candidate_gifs")))
+                if len(observed) == 1:
+                    preference_events.PreferenceEventService(reader).record_pairwise("B", "A")
+
+            monkeypatch.setattr(
+                preference_events.PreferenceEventService, "_best_effort_scoring_vector", on_vector,
+            )
+            api.pairwise(api.PairwiseRequest(winner_id="A", loser_id="B"))
+            assert observed[0] == {"A": "liked", "B": "disliked"}
+            assert observed[1:] == [{"A": "disliked", "B": "liked"}] * 3
+        assert len(self.enqueued) == 2
+        latest = preference_events.load_latest_scoring_events(conn)
+        assert {r["target_id"]: r["rating"] for r in latest.values()} == {
+            "A": "dislike", "B": "like",
+        }
+
+    def test_keyed_retry_does_not_override_correction_or_change_learning_watermark(self, pair_db):
+        from app.routers import candidates as api
+        from app.services.learning_jobs import _effective_event_watermark
+        from app.services.preference_events import PreferenceEventService
+
+        conn, path = pair_db
+        body = api.PairwiseRequest(winner_id="A", loser_id="B", idempotency_key="choice-1")
+        events = api.pairwise(body)
+        assert api.pairwise(body) == events
+        assert conn.execute("SELECT COUNT(*) FROM preference_events").fetchone()[0] == 2
+        assert len(self.enqueued) == 1
+        PreferenceEventService(conn).correct_feedback(events["winner_event_id"], "neutral", "fix")
+        before = _effective_event_watermark(conn)
+        with closing(_conn(path)) as other:
+            assert PreferenceEventService(other).record_pairwise(
+                "A", "B", idempotency_key="choice-1",
+            ) == (events["winner_event_id"], events["loser_event_id"])
+        with pytest.raises(HTTPException) as exc:
+            api.pairwise(api.PairwiseRequest(winner_id="B", loser_id="A", idempotency_key="choice-1"))
+        assert exc.value.status_code == 409 and not conn.in_transaction
+        assert _effective_event_watermark(conn) == before
+        assert len(self.enqueued) == 2
+        # Only the uncorrected side is still eligible for undo.
+        api.undo_last_action()
+        assert dict(conn.execute("SELECT candidate_id, status FROM candidate_gifs")) == {
+            "A": "neutral", "B": "candidate",
+        }
+
+    def test_concurrent_keyed_retries_publish_one_comparison(self, pair_db):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from app.services.preference_events import PreferenceEventService
+
+        conn, path = pair_db
+        start = Barrier(2, timeout=5)
+
+        def submit():
+            with closing(sqlite3.connect(path)) as writer:
+                writer.row_factory = sqlite3.Row
+                start.wait()
+                return PreferenceEventService(writer).record_pairwise(
+                    "A", "B", idempotency_key="shared-key",
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first, second = executor.submit(submit), executor.submit(submit)
+            assert first.result(timeout=10) == second.result(timeout=10)
+        assert conn.execute("SELECT COUNT(*) FROM preference_events").fetchone()[0] == 2
+        assert len(self.enqueued) == 1
+
+    def test_undo_restores_both_previous_statuses_and_retry_keeps_undo(self, pair_db):
+        from app.routers import candidates as api
+
+        conn, _ = pair_db
+        conn.execute("UPDATE candidate_gifs SET status='neutral' WHERE candidate_id='A'")
+        conn.commit()
+        body = api.PairwiseRequest(winner_id="A", loser_id="B", idempotency_key="choice-1")
+        events = api.pairwise(body)
+        result = api.undo_last_action()
+        assert result["event_id"] == events["loser_event_id"]
+        assert api.pairwise(body) == events
+        assert api.undo_last_action()["status"] == "nothing_to_undo"
+        assert conn.execute("SELECT COUNT(undone_at) FROM preference_events").fetchone()[0] == 2
+        assert dict(conn.execute("SELECT candidate_id, status FROM candidate_gifs")) == {
+            "A": "neutral", "B": "candidate",
+        }
+        assert len(self.enqueued) == 2 and self.enqueued[-1] == {}
+
+    @pytest.mark.parametrize("failure", ["event", "status"])
+    def test_paired_undo_rolls_back_if_second_update_fails(self, pair_db, failure):
+        from app.routers import candidates as api
+
+        conn, _ = pair_db
+        api.pairwise(api.PairwiseRequest(winner_id="A", loser_id="B"))
+        if failure == "event":
+            conn.execute("""CREATE TRIGGER block_undo BEFORE UPDATE OF undone_at ON preference_events
+                            WHEN OLD.target_id='A' BEGIN SELECT RAISE(ABORT, 'refused'); END""")
+        else:
+            conn.execute("""CREATE TRIGGER ignore_undo BEFORE UPDATE ON candidate_gifs
+                            WHEN OLD.candidate_id='A' BEGIN SELECT RAISE(IGNORE); END""")
+        with pytest.raises(sqlite3.IntegrityError):
+            api.undo_last_action()
+        assert conn.execute("SELECT COUNT(undone_at) FROM preference_events").fetchone()[0] == 0
+        assert dict(conn.execute("SELECT candidate_id, status FROM candidate_gifs")) == {
+            "A": "liked", "B": "disliked",
+        }
+        assert len(self.enqueued) == 1 and not conn.in_transaction
+
+    @pytest.mark.parametrize("corrected", ["A", "B"])
+    def test_later_correction_to_preexisting_vote_prevents_group_undo(self, pair_db, corrected):
+        from app.routers import candidates as api
+        from app.services.preference_events import PreferenceEventService
+
+        conn, _ = pair_db
+        service = PreferenceEventService(conn)
+        old = service.record_feedback(
+            target_type="candidate_gif", target_id=corrected, rating="like",
+            source_video_sha256="video-" + corrected, scenario_keys=[],
+        )
+        api.pairwise(api.PairwiseRequest(winner_id="A", loser_id="B"))
+        service.correct_feedback(old.event_id, "neutral", "reconsidered")
+        assert api.undo_last_action()["candidate_id"] == "B"
+        assert conn.execute("SELECT COUNT(undone_at) FROM preference_events").fetchone()[0] == 1
+        assert conn.execute("SELECT status FROM candidate_gifs WHERE candidate_id=?",
+                            (corrected,)).fetchone()[0] == "neutral"
+
+    def test_legacy_pairwise_notes_alone_never_group_undo(self, pair_db):
+        from app.routers import candidates as api
+        from app.services.preference_events import PreferenceEventService
+
+        conn, _ = pair_db
+        svc = PreferenceEventService(conn)
+        for cid, rating, note in [("A", "like", "pairwise:winner over B"),
+                                  ("B", "dislike", "pairwise:loser to A")]:
+            svc.record_feedback(target_type="candidate_gif", target_id=cid, rating=rating,
+                                source_video_sha256="video-" + cid, scenario_keys=[], note=note)
+        assert api.undo_last_action()["candidate_id"] == "B"
+        assert dict(conn.execute("SELECT candidate_id, status FROM candidate_gifs")) == {
+            "A": "liked", "B": "candidate",
+        }
 
     def test_pairwise_nonexistent_winner_returns_404(self, monkeypatch):
         """Pairwise endpoint returns 404 for unknown winner_id."""
@@ -356,6 +574,7 @@ class TestCorrection:
         conn = _conn()
         _insert_candidate(conn, "cand-correct", source_video_sha256="video-a",
                           scenario_keys_json=json.dumps(["emotion:joy"]))
+        _insert_vector(conn, "cand-correct")
         svc = PreferenceEventService(conn)
         original = svc.record_feedback(
             target_type="candidate_gif",
@@ -441,29 +660,105 @@ class TestExplanation:
 
 
 class TestProfilePreview:
-    def test_preview_does_not_publish(self, monkeypatch):
-        """Preview returns gate info without publishing a profile."""
+    @pytest.fixture
+    def ready_profile_db(self, monkeypatch, tmp_path):
         from app.routers import preference as preference_router
 
-        conn = _conn()
-        monkeypatch.setattr(preference_router, "get_connection", lambda: conn)
+        db_path = tmp_path / "profile.db"
+        with closing(_conn(db_path)) as conn:
+            _seed_profile_feedback(conn)
+        monkeypatch.setattr(preference_router, "get_connection", lambda: _conn(db_path))
+        return db_path
 
-        # Check no publication exists before calling preview
-        current_before = conn.execute(
-            "SELECT COUNT(*) FROM preference_profile_current"
-        ).fetchone()[0]
+    def test_preview_does_not_publish(self, ready_profile_db):
+        """Even a ready preview must leave the profile and publication tables empty."""
+        from app.routers import preference as preference_router
 
         result = preference_router.preview_profile_endpoint()
 
-        assert "profile_version" in result
-        assert "status" in result
-        assert result["status"] in ("ready", "blocked")
-        assert "gate_reasons" in result
-        assert "metrics" in result
+        assert result["profile_version"]
+        assert result["status"] == "ready"
+        assert result["gate_reasons"] == []
+        assert result["metrics"]["effective_feedback_count"] == 40
+        with closing(sqlite3.connect(ready_profile_db)) as check:
+            assert check.execute("SELECT * FROM preference_profile_builds").fetchone() is None
+            assert check.execute("SELECT * FROM preference_profile_current").fetchone() is None
+            assert check.execute("SELECT * FROM preference_profile_publications").fetchone() is None
 
-        # The endpoint closes the connection in its finally block, so
-        # we verified there was no publication BEFORE the call.
-        assert current_before == 0
+    def test_build_without_arguments_uses_defaults(self, ready_profile_db):
+        from app.routers import preference as preference_router
+
+        result = preference_router.trigger_build()
+
+        assert result["status"] == "built"
+        assert result["effective_feedback_count"] == 40
+        with closing(sqlite3.connect(ready_profile_db)) as check:
+            assert check.execute(
+                "SELECT profile_version, status FROM preference_profile_builds"
+            ).fetchall() == [(result["profile_version"], "completed")]
+
+    def test_blocked_build_survives_close_but_dry_run_does_not_write(self, tmp_path, monkeypatch):
+        from app.routers import preference as api
+
+        path = tmp_path / "empty.db"
+        monkeypatch.setattr(api, "get_connection", lambda: _conn(path))
+        assert api.trigger_build(api.BuildRequest(dry_run=True))["status"] == "blocked"
+        with closing(_conn(path)) as check:
+            assert not check.execute("SELECT * FROM preference_profile_builds").fetchall()
+        result = api.trigger_build()
+        assert result["status"] == "blocked"
+        with closing(_conn(path)) as check:
+            row = check.execute(
+                "SELECT status, gate_reasons_json FROM preference_profile_builds WHERE profile_version=?",
+                (result["profile_version"],),
+            ).fetchone()
+            assert row is not None and row["status"] == "blocked"
+            assert json.loads(row["gate_reasons_json"]) == result["gate_reasons"]
+            assert not check.execute("SELECT * FROM preference_profile_current").fetchall()
+
+    def test_blocked_retry_cannot_demote_published_version(self, ready_profile_db, monkeypatch):
+        from app.routers import preference as api
+        from app.services.preference_memory import PreferenceMemoryService
+
+        version = api.trigger_build()["profile_version"]
+        api.publish_profile(version)
+        monkeypatch.setattr(PreferenceMemoryService, "_compute_centroid", lambda *_a, **_kw: None)
+        blocked = api.trigger_build()
+        assert blocked["status"] == "blocked"
+        assert blocked["profile_version"] == version
+        with closing(_conn(ready_profile_db)) as check:
+            row = check.execute(
+                """SELECT b.status, b.gate_reasons_json FROM preference_profile_builds b
+                   JOIN preference_profile_current c USING(profile_version)
+                   WHERE c.profile_version=?""", (version,),
+            ).fetchone()
+            assert tuple(row) == ("completed", "[]")
+
+    @pytest.mark.parametrize("endpoint", ["preview", "build"])
+    def test_optional_profile_body_over_http(self, monkeypatch, endpoint):
+        from app.routers import preference as preference_router
+
+        def connect():
+            conn = _conn()
+            _insert_candidate(conn, "cand-a", source_video_sha256="video-a")
+            _insert_feedback(conn, "cand-a", source_video_sha256="video-a")
+            return conn
+
+        monkeypatch.setattr(preference_router, "get_connection", connect)
+        app = FastAPI()
+        app.include_router(preference_router.router)
+        path = f"/api/preference/profiles/{endpoint}"
+        with TestClient(app) as client:
+            plain = client.post(path)
+            excluded = client.post(path, json={"exclude_source_videos": ["video-a"]})
+            invalid = client.post(path, json={"exclude_source_videos": "video-a"})
+
+        assert plain.status_code == excluded.status_code == 200
+        assert invalid.status_code == 422
+        for response, expected_count in [(plain, 1), (excluded, 0)]:
+            payload = response.json()
+            metrics = payload["metrics"] if endpoint == "preview" else payload
+            assert metrics["effective_feedback_count"] == expected_count
 
 
 # ── profile rollback ────────────────────────────────────────────────────────

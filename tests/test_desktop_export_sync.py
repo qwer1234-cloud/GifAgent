@@ -854,7 +854,7 @@ def _install_fake_webview(monkeypatch):
     fake = types.ModuleType("webview")
     fake.create_window = lambda *args, **kwargs: FakeWindow()
     fake.start = _fake_webview_start
-    sys.modules["webview"] = fake
+    monkeypatch.setitem(sys.modules, "webview", fake)
 
 
 def _install_os_exit_guard(monkeypatch):
@@ -889,6 +889,8 @@ def test_startup_runs_initial_sync_after_db_init_before_task_worker(
         launcher, "start_background_sync", lambda event: calls.append("bg")
     )
     monkeypatch.setattr(launcher, "stop_background_sync", lambda event=None: None)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(launcher, "__file__", str(tmp_path / "app/ui/launcher.py"))
     _install_fake_webview(monkeypatch)
     _install_os_exit_guard(monkeypatch)
 
@@ -901,7 +903,7 @@ def test_startup_runs_initial_sync_after_db_init_before_task_worker(
 
 
 def test_startup_sync_failure_logs_warning_and_startup_continues(
-    monkeypatch, capsys
+    monkeypatch, tmp_path, capsys
 ):
     from app.ui import launcher
 
@@ -922,6 +924,8 @@ def test_startup_sync_failure_logs_warning_and_startup_continues(
         launcher, "start_background_sync", lambda event: calls.append("bg")
     )
     monkeypatch.setattr(launcher, "stop_background_sync", lambda event=None: None)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(launcher, "__file__", str(tmp_path / "app/ui/launcher.py"))
     _install_fake_webview(monkeypatch)
     _install_os_exit_guard(monkeypatch)
 
@@ -980,7 +984,7 @@ def test_window_close_forces_process_exit_when_graceful_shutdown_blocks():
         callback_thread.join(timeout=1.0)
 
 
-def test_graceful_shutdown_stops_ollama_runtime(monkeypatch, capsys):
+def test_graceful_shutdown_stops_ollama_runtime(monkeypatch, tmp_path, capsys):
     """Desktop shutdown must invoke the Ollama runtime shutdown exactly once."""
     from app.ui import launcher
 
@@ -1011,6 +1015,8 @@ def test_graceful_shutdown_stops_ollama_runtime(monkeypatch, capsys):
         return original_stop(*args, **kwargs)
 
     monkeypatch.setattr(launcher, "stop_api_server", tracking_stop)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(launcher, "__file__", str(tmp_path / "app/ui/launcher.py"))
     _install_fake_webview(monkeypatch)
     _install_os_exit_guard(monkeypatch)
 

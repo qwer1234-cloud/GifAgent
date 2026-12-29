@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 
-from fastapi import APIRouter, Body, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 
 from app.db import get_connection as get_library_conn
 from app.quality_lab.schema import connect_quality_db
@@ -35,9 +35,12 @@ from app.services.attention import (
     list_attention_items,
 )
 from app.services.embedding import compute_text_embedding
+from app.services.agent_memory.library import MemoryPreview, preview as memory_preview
+from app.services.workbench_reads import id_batches
 from app.services.library_search import LibrarySearchService
 from app.services.timeline import (
     TimelineWindow,
+    candidate_timeline,
     load_timeline_window,
     potplayer_target,
 )
@@ -200,6 +203,44 @@ def search_candidates(
         conn.close()
 
 
+@dataclass(frozen=True)
+class MemoryMedia:
+    preview_path: str | None
+    start_sec: float
+    end_sec: float
+
+
+@dataclass(frozen=True)
+class MemoryResponse:
+    memory: MemoryPreview
+    media: dict[str, MemoryMedia]
+
+
+@router.get("/candidates/{candidate_id}/agent-memory", response_model=MemoryResponse)
+def preview_agent_memory(candidate_id: str, preserve_top3: bool = True) -> MemoryResponse:
+    """Compare pending clips on one source. No embedding calls, task changes or score writes."""
+    conn = get_library_conn()
+    try:
+        conn.execute("SAVEPOINT memory_response")
+        report = memory_preview(conn, candidate_id, preserve_top3=preserve_top3)
+        ids = [item.candidate_id for item in report.suggestions]
+        media = {}
+        for marks, batch in id_batches(conn, ids):
+            for cid, path, start, end in conn.execute(
+                f"""SELECT candidate_id, COALESCE(NULLIF(preview_path, ''), artifact_path), start_sec, end_sec
+                    FROM candidate_gifs WHERE candidate_id IN ({marks})""", batch
+            ):
+                media[cid] = MemoryMedia(path, start, end)
+        conn.execute("RELEASE memory_response")
+        return MemoryResponse(report, media)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Candidate unavailable") from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="Memory temporarily unavailable") from exc
+    finally:
+        conn.close()
+
+
 @router.get("/search/index-health", response_model=IndexHealth)
 def search_index_health():
     """Return the health of the search index and vector coverage."""
@@ -283,6 +324,25 @@ def _to_timeline_response(
         candidates=[_build(s) for s in window.candidates],
         generated_gifs=[_build(s) for s in window.generated_gifs],
     )
+
+
+@router.get("/candidates/{candidate_id}/timeline")
+def get_candidate_timeline(
+    candidate_id: str,
+    start_sec: float = Query(0.0, ge=0, allow_inf_nan=False),
+    end_sec: float = Query(60.0, gt=0, allow_inf_nan=False),
+    max_thumbnails: int = Query(60, ge=0, le=60),
+) -> TimelineWindowResponse:
+    if end_sec <= start_sec:
+        raise HTTPException(422, "End must follow start")
+    conn = get_library_conn()
+    try:
+        resolved = candidate_timeline(conn, candidate_id, start_sec, end_sec, max_thumbnails)
+        if resolved is None:
+            raise HTTPException(404, "Candidate no longer exists")
+        return _to_timeline_response(*resolved)
+    finally:
+        conn.close()
 
 
 @router.get("/videos/{video_id}/timeline")
@@ -471,13 +531,17 @@ def create_collection(
 @router.post("/collections/{collection_id}/refresh", response_model=CollectionVersion)
 def refresh_collection(collection_id: str):
     """Run the collection's query + diversity and store a new version."""
-    from app.services.collections import CollectionService
+    from app.services.collections import CollectionConflict, CollectionNotFound, CollectionService
 
     conn = get_library_conn()
     try:
         search_svc = LibrarySearchService(conn, embedder=compute_text_embedding)
         svc = CollectionService(conn, search_svc)
         return svc.refresh(collection_id)
+    except CollectionNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except CollectionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     finally:
         conn.close()
 
@@ -485,13 +549,15 @@ def refresh_collection(collection_id: str):
 @router.post("/collections/{collection_id}/freeze", response_model=CollectionVersion)
 def freeze_collection(collection_id: str):
     """Mark a collection as frozen (no further refreshes allowed)."""
-    from app.services.collections import CollectionService
+    from app.services.collections import CollectionNotFound, CollectionService
 
     conn = get_library_conn()
     try:
         search_svc = LibrarySearchService(conn)
         svc = CollectionService(conn, search_svc)
         return svc.freeze(collection_id)
+    except CollectionNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
     finally:
         conn.close()
 
@@ -686,12 +752,16 @@ def export_collection(
     Writes a deterministic JSON manifest and a binary PBF file.
     Returns an ``ExportReport`` with paths and missing-candidate info.
     """
-    from app.services.collections import CollectionService
+    from app.services.collections import CollectionConflict, CollectionNotFound, CollectionService
 
     conn = get_library_conn()
     try:
         search_svc = LibrarySearchService(conn)
         svc = CollectionService(conn, search_svc)
         return svc.export(collection_id, Path(output_dir))
+    except CollectionNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except CollectionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     finally:
         conn.close()

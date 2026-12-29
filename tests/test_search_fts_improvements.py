@@ -1,7 +1,6 @@
 import json
 import logging
 import sqlite3
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -61,6 +60,263 @@ def test_db(tmp_path):
     conn.commit()
     yield conn, db_path
     conn.close()
+
+
+def _seed_fts_candidates(conn, start=1, stop=6):
+    conn.executemany(
+        """INSERT INTO candidate_gifs (candidate_id, vlm_summary_json, tags_json, created_at,
+                                      source_video_path, start_sec, end_sec, status)
+           VALUES (?, ?, '[]', '2026-08-01', 'fixture.mp4', 0, 1, 'candidate')""",
+        [(f"c{i}", json.dumps({"caption": f"original {i}"})) for i in range(start, stop)],
+    )
+    conn.commit()
+
+
+def _fts_rows(conn):
+    return [tuple(row) for row in conn.execute(
+        "SELECT candidate_id, summary FROM candidate_search_fts ORDER BY candidate_id"
+    )]
+
+
+def test_startup_logs_failed_fts_repair_and_retries_after_fix(test_db, monkeypatch, caplog):
+    conn, path = test_db
+    monkeypatch.setattr("app.db.DB_PATH", str(path))
+    _seed_fts_candidates(conn)
+    conn.execute("""UPDATE candidate_gifs SET vlm_summary_json='{"caption":["bad"]}'
+                    WHERE candidate_id='c3'""")
+    conn.commit()
+    caplog.set_level(logging.INFO, logger="app.db")
+
+    init_db()
+    assert "Auto FTS rebuild failed in init_db" in caplog.text
+    assert "Auto-healed empty FTS" not in caplog.text
+    assert _fts_rows(conn) == []
+
+    conn.execute("""UPDATE candidate_gifs SET vlm_summary_json='{"caption":"fixed"}'
+                    WHERE candidate_id='c3'""")
+    conn.commit()
+    caplog.clear()
+    init_db()
+    assert "Auto-healed empty FTS index: 5 candidates indexed" in caplog.text
+    assert _fts_rows(conn) == [(f"c{i}", "fixed" if i == 3 else f"original {i}") for i in range(1, 6)]
+
+
+@pytest.mark.parametrize("previous", [False, True])
+def test_failed_force_preserves_search_and_retries_on_plain_rebuild(test_db, previous):
+    conn, path = test_db
+    _seed_fts_candidates(conn)
+    svc = LibrarySearchService(conn)
+    if previous:
+        assert svc.rebuild_index().inserted == 5
+    published = _fts_rows(conn)
+    conn.execute("""UPDATE candidate_gifs SET vlm_summary_json='{"caption":"changed"}'""")
+    conn.execute("""UPDATE candidate_gifs SET vlm_summary_json='{"caption":["bad"]}'
+                    WHERE candidate_id='c3'""")
+    conn.commit()
+
+    failed = svc.rebuild_index(batch_size=2, force=True)
+    assert failed.errors == 1 and "c3" in failed.error_details[0]
+    assert failed.inserted == failed.batch_commits == 0
+    assert _fts_rows(conn) == published
+
+    # A fresh connection must not depend on an in-memory retry flag.
+    retry = sqlite3.connect(path)
+    retry.row_factory = sqlite3.Row
+    try:
+        retry.execute("""UPDATE candidate_gifs SET vlm_summary_json='{"caption":"fixed"}'
+                         WHERE candidate_id='c3'""")
+        retry.commit()
+        restarted = LibrarySearchService(retry)
+        report = restarted.rebuild_index(batch_size=2)
+        assert report.errors == 0 and report.inserted == report.scanned == 5
+        assert _fts_rows(retry) == [(f"c{i}", "fixed" if i == 3 else "changed") for i in range(1, 6)]
+        assert restarted.rebuild_index().scanned == 0
+    finally:
+        retry.close()
+
+
+def test_failed_incremental_batch_never_skips_bad_row_or_loses_existing_fts(test_db):
+    conn, _ = test_db
+    _seed_fts_candidates(conn, stop=3)
+    svc = LibrarySearchService(conn)
+    assert svc.rebuild_index().inserted == 2
+    _seed_fts_candidates(conn, start=3)
+    # A materializer may have written the FTS row independently of the cursor.
+    conn.execute("INSERT INTO candidate_search_fts (candidate_id, summary) VALUES ('c4', 'old')")
+    conn.execute("UPDATE candidate_gifs SET tags_json='42' WHERE candidate_id='c4'")
+    conn.commit()
+    published = _fts_rows(conn)
+    failed = svc.rebuild_index(batch_size=1)
+    assert failed.errors == 1 and "c4" in failed.error_details[0]
+    assert _fts_rows(conn) == published
+    assert failed.last_candidate_id == "c2"
+    assert conn.execute("SELECT last_candidate_id FROM search_index_state").fetchone()[0] == "c2"
+
+    conn.execute("UPDATE candidate_gifs SET tags_json='[]' WHERE candidate_id='c4'")
+    conn.commit()
+    report = svc.rebuild_index(batch_size=1)
+    assert report.scanned == report.inserted == 3
+    assert _fts_rows(conn) == [(f"c{i}", f"original {i}") for i in range(1, 6)]
+    assert tuple(conn.execute(
+        "SELECT last_candidate_id, indexed_count, total_count FROM search_index_state"
+    ).fetchone()) == ("c5", 5, 5)
+    assert svc.rebuild_index().scanned == 0
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+def test_plain_rebuild_heals_legacy_hole_before_watermark(test_db, orphan):
+    conn, _ = test_db
+    _seed_fts_candidates(conn)
+    svc = LibrarySearchService(conn)
+    svc.rebuild_index()
+    conn.execute("DELETE FROM candidate_search_fts WHERE candidate_id='c3'")
+    conn.execute("UPDATE search_index_state SET indexed_count=4 WHERE last_candidate_id='c5'")
+    if orphan:
+        conn.execute("INSERT INTO candidate_search_fts (candidate_id) VALUES ('orphan')")
+    conn.commit()
+
+    report = svc.rebuild_index()
+    assert report.errors == 0 and report.inserted == 5
+    assert _fts_rows(conn) == [(f"c{i}", f"original {i}") for i in range(1, 6)]
+    assert svc.rebuild_index().scanned == 0
+
+
+@pytest.mark.parametrize("extras", [("c3",), ("orphan",), ("c3", "orphan")])
+def test_complete_cursor_repairs_phantom_hits_and_orphans(test_db, extras, monkeypatch):
+    monkeypatch.delenv("GIFAGENT_SEARCH_FTS_V2", raising=False)
+    conn, _ = test_db
+    _seed_fts_candidates(conn)
+    svc = LibrarySearchService(conn)
+    assert svc.rebuild_index().inserted == 5
+    conn.executemany(
+        "INSERT INTO candidate_search_fts(candidate_id, summary) VALUES (?, 'phantom')",
+        [(key,) for key in extras],
+    )
+    conn.commit()
+    match = "SELECT candidate_id FROM candidate_search_fts WHERE candidate_search_fts MATCH 'phantom'"
+    assert len(conn.execute(match).fetchall()) == len(extras)
+    query = SearchQuery(text="phantom")
+    assert svc.search(query).total == (1 if "c3" in extras else 0)
+
+    report = svc.rebuild_index(batch_size=2)
+    assert report.errors == 0
+    assert svc.search(query).total == 0
+    assert not conn.execute(match).fetchall()
+    assert _fts_rows(conn) == [(f"c{i}", f"original {i}") for i in range(1, 6)]
+    assert svc.rebuild_index().scanned == 0
+
+
+def test_incremental_rebuild_only_visits_new_already_materialized_ids(test_db):
+    conn, _ = test_db
+    _seed_fts_candidates(conn)
+    svc = LibrarySearchService(conn)
+    assert svc.rebuild_index().inserted == 5
+    _seed_fts_candidates(conn, start=6, stop=8)
+    conn.execute("INSERT INTO candidate_search_fts(candidate_id, summary) VALUES ('c7', 'stale')")
+    conn.commit()
+    report = svc.rebuild_index(batch_size=1)
+    assert report.scanned == report.inserted == 2
+    assert _fts_rows(conn) == [(f"c{i}", f"original {i}") for i in range(1, 8)]
+    assert svc.rebuild_index().scanned == 0
+
+
+def test_forced_watermark_exception_retries_old_rows_after_restart(test_db):
+    conn, path = test_db
+    _seed_fts_candidates(conn)
+    svc = LibrarySearchService(conn)
+    svc.rebuild_index()
+    published = _fts_rows(conn)
+    conn.execute("""UPDATE candidate_gifs SET vlm_summary_json='{"caption":"updated"}' WHERE candidate_id='c1'""")
+    conn.execute(
+        """CREATE TRIGGER reject_cursor BEFORE INSERT ON search_index_state
+           BEGIN SELECT RAISE(ABORT, 'cursor refused'); END"""
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError, match="cursor refused"):
+        svc.rebuild_index(batch_size=1, force=True)
+    assert not conn.in_transaction
+    assert _fts_rows(conn) == published
+
+    retry = sqlite3.connect(path)
+    retry.row_factory = sqlite3.Row
+    try:
+        retry.execute("DROP TRIGGER reject_cursor")
+        report = LibrarySearchService(retry).rebuild_index()
+        assert report.errors == 0 and report.inserted == 5
+        assert _fts_rows(retry) == [("c1", "updated"), *published[1:]]
+    finally:
+        retry.close()
+
+
+def test_failed_force_retry_marker_obeys_caller_transaction(test_db):
+    conn, _ = test_db
+    _seed_fts_candidates(conn)
+    svc = LibrarySearchService(conn)
+    svc.rebuild_index()
+    published = _fts_rows(conn)
+    conn.execute("BEGIN")
+    conn.execute("""UPDATE candidate_gifs SET vlm_summary_json='{"caption":"changed"}'""")
+    conn.execute(
+        """CREATE TRIGGER reject_cursor BEFORE INSERT ON search_index_state
+           BEGIN SELECT RAISE(ABORT, 'cursor refused'); END"""
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="cursor refused"):
+        svc.rebuild_index(force=True)
+    assert conn.in_transaction
+    assert _fts_rows(conn) == published
+    assert conn.execute("SELECT last_candidate_created_at FROM search_index_state").fetchone()[0] is None
+    assert conn.execute("SELECT vlm_summary_json FROM candidate_gifs").fetchone()[0] == '{"caption":"changed"}'
+    conn.rollback()
+    assert svc.rebuild_index().scanned == 0
+    assert _fts_rows(conn) == published
+
+
+def test_watermark_write_failure_rolls_back_even_in_autocommit(test_db):
+    conn, _ = test_db
+    conn.isolation_level = None
+    _seed_fts_candidates(conn, stop=3)
+    svc = LibrarySearchService(conn)
+    svc.rebuild_index()
+    published = _fts_rows(conn)
+    _seed_fts_candidates(conn, start=3)
+    conn.execute(
+        """CREATE TRIGGER reject_cursor BEFORE INSERT ON search_index_state
+           BEGIN SELECT RAISE(ABORT, 'cursor refused'); END"""
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="cursor refused"):
+        svc.rebuild_index(batch_size=1)
+
+    assert not conn.in_transaction
+    assert _fts_rows(conn) == published
+    assert conn.execute("SELECT last_candidate_id FROM search_index_state").fetchone()[0] == "c2"
+    conn.execute("DROP TRIGGER reject_cursor")
+    assert svc.rebuild_index().inserted == 3
+
+
+def test_force_rebuild_does_not_publish_intermediate_batches(test_db):
+    conn, path = test_db
+    _seed_fts_candidates(conn)
+    svc = LibrarySearchService(conn)
+    svc.rebuild_index()
+    published = _fts_rows(conn)
+    conn.execute("""UPDATE candidate_gifs SET vlm_summary_json='{"caption":"changed"}'""")
+    conn.commit()
+    observed = []
+    reader = sqlite3.connect(path, timeout=0)
+
+    def observe(statement):
+        if statement.startswith("INSERT INTO candidate_search_fts"):
+            observed.append(_fts_rows(reader))
+
+    try:
+        conn.set_trace_callback(observe)
+        assert svc.rebuild_index(batch_size=1, force=True).inserted == 5
+        assert observed == [published] * 5
+        assert _fts_rows(reader) == [(f"c{i}", "changed") for i in range(1, 6)]
+    finally:
+        conn.set_trace_callback(None)
+        reader.close()
 
 
 def test_rebuild_index_force_cleans_empty_fts_when_state_stale(test_db):
@@ -165,7 +421,7 @@ def test_init_db_auto_heals_empty_fts_with_stale_state(test_db, monkeypatch):
 
 def test_candidate_service_and_import_sync_deduplicates_fts(test_db):
     conn, _ = test_db
-    svc = CandidateService(conn)
+    svc = CandidateService(conn, embed_fn=lambda _: [1.0] * 768)
 
     run_cand = {
         "run_candidate_id": "rcand_1",
@@ -301,10 +557,24 @@ def test_index_health_logs_warning_on_missing_or_failed_tables(test_db, caplog):
         assert any("candidate_search_fts query failed" in r.message for r in caplog.records)
 
 
-def test_build_fts_v2_allow_production_guard(tmp_path):
+@pytest.fixture
+def fts_inputs(tmp_path):
+    from scripts.token_sprint.build_fts_v2 import INPUTS_MANIFEST_NAME
+
+    sprint_root = tmp_path / "token_sprint"
+    sprint_root.mkdir()
+    source = tmp_path / "source.db"
+    source.touch()
+    (sprint_root / INPUTS_MANIFEST_NAME).write_text(
+        json.dumps({"source_db_abs": str(source.resolve())}), encoding="utf-8"
+    )
+    return sprint_root, source
+
+
+def test_build_fts_v2_allow_production_guard(tmp_path, fts_inputs):
     from scripts.token_sprint.build_fts_v2 import _guard_db_target, BuildError
 
-    sprint_root = Path("data/token_sprint")
+    sprint_root, _ = fts_inputs
     dist_db = tmp_path / "dist" / "GifAgentUI" / "data" / "library.db"
     dist_db.parent.mkdir(parents=True, exist_ok=True)
     dist_db.touch()
@@ -315,3 +585,23 @@ def test_build_fts_v2_allow_production_guard(tmp_path):
 
     # With allow_production: succeeds
     _guard_db_target(dist_db, sprint_root, allow_production=True)
+
+
+def test_build_fts_v2_also_protects_the_source_outside_dist(fts_inputs):
+    from scripts.token_sprint.build_fts_v2 import BuildError, _guard_db_target
+
+    sprint_root, source = fts_inputs
+    with pytest.raises(BuildError, match="production library pinned"):
+        _guard_db_target(source, sprint_root)
+    _guard_db_target(source, sprint_root, allow_production=True)
+
+
+@pytest.mark.parametrize("allow_production", [False, True])
+def test_build_fts_v2_never_writes_the_original_snapshot(fts_inputs, allow_production):
+    from scripts.token_sprint.build_fts_v2 import SNAPSHOT_ORIGINAL_NAME, BuildError, _guard_db_target
+
+    sprint_root, _ = fts_inputs
+    original = sprint_root / SNAPSHOT_ORIGINAL_NAME
+    original.touch()
+    with pytest.raises(BuildError, match="read-only snapshot original"):
+        _guard_db_target(original, sprint_root, allow_production=allow_production)

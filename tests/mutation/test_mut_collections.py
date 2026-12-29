@@ -117,7 +117,7 @@ def test_cosine_distance_basics_and_clamping():
 
 # ── _farthest_first_select ──────────────────────────────────────────────────
 
-DIM = 8
+DIM = REQUIRED_EMBEDDING_DIM
 
 
 def _vec(index: int) -> np.ndarray:

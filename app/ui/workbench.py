@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import Any
 
 import gradio as gr
 
@@ -92,7 +93,7 @@ def load_layout_css() -> str:
         return f.read()
 
 
-def launch_kwargs() -> dict:
+def launch_kwargs() -> dict[str, Any]:
     """Return keyword arguments for ``app.launch(**launch_kwargs())``."""
     # Deferred imports to avoid circular dependencies with settings / review.
     from app.ui.tabs.settings import CONFIG_TOOLTIP_CSS, CONFIG_TOOLTIP_JS
@@ -113,32 +114,32 @@ def launch_kwargs() -> dict:
 # ---------------------------------------------------------------------------
 
 
-def build_today_tab(context) -> None:
-    """Build the Today summary tab (placeholder)."""
+def build_today_tab(context: WorkbenchContext, *, app: gr.Blocks | None = None) -> None:
+    """Build the Today summary tab."""
     from app.ui.tabs.today import build_today_tab as _build
 
-    _build(context)
+    _build(context, app=app)
 
 
-def build_search_tab(context) -> None:
-    """Build the Search tab (placeholder)."""
+def build_search_tab(context: WorkbenchContext) -> None:
+    """Build search results and the interactive timeline."""
     from app.ui.tabs.search import build_search_tab as _build
 
     _build(context)
 
 
-def build_collections_tab(context) -> None:
-    """Build the Collections tab (placeholder)."""
+def build_collections_tab(context: WorkbenchContext, *, app: gr.Blocks | None = None) -> None:
+    """Connect the collection list to page load."""
     from app.ui.tabs.collections import build_collections_tab as _build
 
-    _build(context)
+    _build(context, app=app)
 
 
-def build_settings_tab(context) -> None:
+def build_settings_tab(context: WorkbenchContext, *, app: gr.Blocks | None = None) -> None:
     """Build the Settings tab — config editor + profile management."""
     from app.ui.tabs.settings import build_settings_tab as _build
 
-    _build(context)
+    _build(context, app=app)
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +166,7 @@ def build_workbench(context: WorkbenchContext) -> gr.Blocks:
 
         # ---- Today ----------------------------------------------------------
         with gr.Tab("今日"):
-            build_today_tab(context)
+            build_today_tab(context, app=app)
 
         # ---- Queue / Control -----------------------------------------------
         with gr.Tab("队列"):
@@ -199,7 +200,7 @@ def build_workbench(context: WorkbenchContext) -> gr.Blocks:
 
         # ---- Collections ---------------------------------------------------
         with gr.Tab("合集"):
-            build_collections_tab(context)
+            build_collections_tab(context, app=app)
 
         # ---- Lab -----------------------------------------------------------
         with gr.Tab("实验室"):
@@ -209,7 +210,7 @@ def build_workbench(context: WorkbenchContext) -> gr.Blocks:
 
         # ---- Settings + Profile --------------------------------------------
         with gr.Tab("设置"):
-            build_settings_tab(context)
+            build_settings_tab(context, app=app)
 
             from app.ui.tabs.profile import build_profile_tab, load_profile_publish_choices
 

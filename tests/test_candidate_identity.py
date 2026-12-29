@@ -60,7 +60,8 @@ def _make_junction(link: Path, target: Path) -> Path:
     completed = subprocess.run(
         ["cmd", "/c", "mklink", "/J", str(link), str(target)],
         capture_output=True,
-        text=True,
+        encoding="oem",
+        errors="replace",
     )
     if completed.returncode != 0:
         pytest.skip(completed.stderr.strip() or completed.stdout.strip() or "junction failed")

@@ -10,19 +10,29 @@ and PotPlayer double-click handler.
 
 from __future__ import annotations
 
+from base64 import b64encode
+from pathlib import Path
+from typing import Any
+
 import gradio as gr
 import httpx
+from PIL import Image
 
-API_BASE = "http://127.0.0.1:8000"
+from app.ui.api_client import API_BASE
+from app.ui.components.agent_memory import build_memory_panel
+from app.ui.components.timeline import TIMELINE_JS, build_timeline_html
+from app.ui.preview_paths import candidate_thumbnail, preview_path
 
 _PAGE_SIZE = 24
+_SearchInputs = tuple[str, str, str, float, float, str, str, str]
+_SearchResult = tuple[list[tuple[str | Image.Image, str]], str, dict[str, Any], int, list[dict[str, Any]]]
 
 
-def _timeline(video_id: str, start_sec: float, end_sec: float) -> str:
-    """Call GET /api/workbench/videos/{video_id}/timeline and return HTML."""
+def _timeline(candidate_id: str, start_sec: float, end_sec: float) -> str:
+    """Use the selected candidate, even when its original is not registered."""
     try:
         resp = httpx.get(
-            f"{API_BASE}/api/workbench/videos/{video_id}/timeline",
+            f"{API_BASE}/api/workbench/candidates/{candidate_id}/timeline",
             params={"start_sec": start_sec, "end_sec": end_sec, "max_thumbnails": 60},
             timeout=15,
         )
@@ -35,10 +45,20 @@ def _timeline(video_id: str, start_sec: float, end_sec: float) -> str:
     candidates = data.get("candidates", [])
     generated = data.get("generated_gifs", [])
 
-    from app.ui.components.timeline import build_timeline_html
+    for span in scenes + candidates + generated:
+        thumbnail = candidate_thumbnail(span["span_id"], span.get("thumbnail_path") or "",
+                                        "data/thumbs/candidates")
+        span["thumbnail_path"] = None
+        if thumbnail:
+            try:
+                data_url = b64encode(Path(thumbnail).read_bytes()).decode("ascii")
+                span["thumbnail_path"] = "data:image/jpeg;base64," + data_url
+            except OSError:
+                pass
 
     return build_timeline_html(
-        video_id=video_id,
+        video_id=data["video_id"],
+        standalone=False,
         start_sec=data.get("start_sec", start_sec),
         end_sec=data.get("end_sec", end_sec),
         scenes=scenes,
@@ -57,9 +77,9 @@ def _search(
     created_after: str,
     created_before: str,
     page: int,
-) -> tuple:
+) -> _SearchResult:
     """Call POST /api/workbench/search and return gallery items + metadata."""
-    params = {
+    params: dict[str, str | int | float] = {
         "query_text": query_text,
         "tags": tags,
         "folder": folder,
@@ -93,11 +113,15 @@ def _search(
     diagnosis = data.get("diagnosis", "")
 
     # Build gallery items (path, label)
-    gallery_items = []
+    gallery_items: list[tuple[str | Image.Image, str]] = []
     for item in items:
-        preview = item.get("preview_path") or item.get("source_video_path") or ""
+        preview = item.get("preview_path")
         label = _build_label(item)
-        gallery_items.append((preview, label))
+        if preview and Path(preview).is_file():
+            gallery_items.append((preview_path(preview) or preview, label))
+        else:
+            # Keep gallery indices aligned without caching a whole source movie.
+            gallery_items.append((Image.new("RGB", (160, 90), "#454954"), "No preview | " + label))
 
     total_pages = max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE)
     parts = [f"{total} results"]
@@ -107,14 +131,14 @@ def _search(
 
     page_slider_update = gr.update(
         value=min(page, total_pages),
-        maximum=total_pages,
+        maximum=max(2, total_pages),
         visible=total_pages > 1,
     )
 
     return gallery_items, status_text, page_slider_update, total, items
 
 
-def _build_label(item: dict) -> str:
+def _build_label(item: dict[str, Any]) -> str:
     """Build a hover label for a gallery item."""
     parts = [
         item.get("candidate_id", ""),
@@ -130,7 +154,7 @@ def _build_label(item: dict) -> str:
     return " | ".join(p for p in parts if p)
 
 
-def build_search_tab(context) -> None:
+def build_search_tab(context: object) -> None:
     """Build the Search tab with filters, text input, gallery, and timeline.
 
     All filter values are sent on every search invocation so pagination
@@ -139,6 +163,8 @@ def build_search_tab(context) -> None:
     When a gallery item is selected the timeline for its source video is
     fetched and rendered below as an interactive SVG.
     """
+    gr.Button("收藏找片段 · 在新原片中查找相似画面", link=f"{API_BASE}/favorite-search",
+              variant="secondary")
     with gr.Row():
         with gr.Column(scale=3):
             query_text = gr.Textbox(
@@ -195,11 +221,14 @@ def build_search_tab(context) -> None:
         elem_classes=["ga-search-gallery"],
     )
 
-    # Timeline section (hidden until a result is selected)
+    memory_slot = gr.Group()
+    # Search and the optional same-film preview share one timeline.
     timeline_html = gr.HTML(
         value="<div style='color:#888; padding:8px;'>Select a result to view its timeline.</div>",
-        visible=True,
+        visible=True, js_on_load=TIMELINE_JS,
     )
+    with memory_slot:
+        build_memory_panel(gallery, result_state, timeline_html, _timeline)
 
     # Shared input list for both search and pagination
     _search_inputs = [
@@ -207,11 +236,11 @@ def build_search_tab(context) -> None:
         status_filter, created_after, created_before,
     ]
 
-    def _do_search(*args) -> tuple:
+    def _do_search(*args: *_SearchInputs) -> _SearchResult:
         """Call _search with all filter values and page=1."""
         return _search(*args, page=1)
 
-    def _do_page(page_val: int, *args) -> tuple:
+    def _do_page(page_val: int, *args: *_SearchInputs) -> _SearchResult:
         """Call _search with the new page and existing filter values."""
         return _search(*args, page=int(page_val))
 
@@ -227,7 +256,7 @@ def build_search_tab(context) -> None:
         except Exception as exc:
             return f"Index rebuild failed: {exc}"
 
-    def _on_select(evt: gr.SelectData, results: list) -> str:
+    def _on_select(evt: gr.SelectData, results: list[dict[str, Any]]) -> str:
         """When a gallery item is selected, fetch and render its timeline."""
         if not results:
             return "<div style='color:#888;'>No result data available.</div>"
@@ -235,13 +264,9 @@ def build_search_tab(context) -> None:
         if idx < 0 or idx >= len(results):
             return "<div style='color:#888;'>Invalid selection.</div>"
         item = results[idx]
-        video_id = item.get("source_video_sha256", "")
-        if not video_id:
-            # Fall back: try to resolve via the media table; for now show a message
-            return "<div style='color:#888;'>Source video not available for this candidate.</div>"
         start_sec = max(item.get("start_sec", 0) - 10, 0)
         end_sec = item.get("end_sec", 0) + 10
-        return _timeline(video_id, start_sec, end_sec)
+        return _timeline(item["candidate_id"], start_sec, end_sec)
 
     search_btn.click(
         fn=_do_search,
@@ -261,9 +286,9 @@ def build_search_tab(context) -> None:
         outputs=[gallery, status_text, page_slider, total_state, result_state],
     )
 
-    page_slider.change(
+    page_slider.input(
         fn=_do_page,
-        inputs=[page_slider] + _search_inputs,
+        inputs=[page_slider, *_search_inputs],
         outputs=[gallery, status_text, page_slider, total_state, result_state],
     )
 

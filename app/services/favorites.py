@@ -1,18 +1,27 @@
-"""Persistent favorite GIF records.
-
-Phase 3: the ``favorite()`` method also records a ``favorite``
-:class:`~app.services.preference_types.FeedbackEvent` so that favorite
-actions appear in the append-only preference event stream alongside
-likes / dislikes / etc.
-"""
+"""Persistent favorite GIFs and their corresponding feedback events."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
-from app.services.preference_events import PreferenceEventService
+from app.services.favorite_records import (
+    FavoriteConflict as FavoriteConflict,
+    _favorite_id as _favorite_id,
+    _path_key as _path_key,
+    _shared_correction_id as _shared_correction_id,
+    claim_corrected_favorite as claim_corrected_favorite,
+    claim_favorite as claim_favorite,
+    remove_linked_favorite as remove_linked_favorite,
+)
+from app.services.preference_types import FeedbackRating
+
+if TYPE_CHECKING:
+    from app.services.preference_events import ReviewResult
 
 
 class FavoriteService:
@@ -20,43 +29,65 @@ class FavoriteService:
         self.conn = conn
 
     def favorite(self, candidate_id: str, full_path: str) -> dict[str, str | bool]:
-        now = datetime.now(timezone.utc).isoformat()
-        cursor = self.conn.execute(
-            """INSERT OR IGNORE INTO favorite_gifs
-               (favorite_id, candidate_id, full_path, created_at)
-               VALUES (?, ?, ?, ?)""",
-            (f"fav_{uuid.uuid4().hex}", candidate_id, full_path, now),
-        )
-        inserted = cursor.rowcount > 0
-
-        # Only record a favorite event when a NEW row was inserted (not on repeat).
-        if inserted:
-            candidate = self.conn.execute(
-                "SELECT source_video_sha256 FROM candidate_gifs WHERE candidate_id=?",
-                (candidate_id,),
-            ).fetchone()
-            if candidate is not None:
-                svc = PreferenceEventService(self.conn)
-                svc.record_feedback(
-                    target_type="candidate_gif",
-                    target_id=candidate_id,
-                    rating="favorite",
-                    source_video_sha256=candidate["source_video_sha256"],
-                    scenario_keys=[],
-                    update_candidate_status=False,  # favorite does not change status
-                )  # record_feedback commits; no extra commit needed here.
-            else:
-                self.conn.commit()
-        else:
-            self.conn.commit()
-
-        row = self.conn.execute(
-            "SELECT full_path FROM favorite_gifs WHERE candidate_id=?",
-            (candidate_id,),
-        ).fetchone()
+        """Direct callers retain their historical favorite rating and explicit path."""
+        _, created = self._save(candidate_id, full_path, None, None)
         return {
-            "candidate_id": candidate_id,
-            "status": "favorited",
-            "full_path": row["full_path"] if row else full_path,
-            "created": inserted,
+            "candidate_id": candidate_id, "status": "favorited",
+            "full_path": full_path, "created": created,
         }
+
+    def review(
+        self, candidate_id: str, *, expected_artifact_path: str | None,
+        validate_artifact: Callable[[str | None, str | None], str],
+        idempotency_key: str | None = None,
+    ) -> ReviewResult:
+        """The review API has historically scored a favorite as a single effective like."""
+        result, _ = self._save(candidate_id, expected_artifact_path, validate_artifact, idempotency_key)
+        return result
+
+    def _save(
+        self, candidate_id: str, supplied_path: str | None,
+        validate_artifact: Callable[[str | None, str | None], str] | None,
+        key: str | None,
+    ) -> tuple[ReviewResult, bool]:
+        from app.services import preference_events as events
+
+        service = events.PreferenceEventService(self.conn)
+        rating: FeedbackRating = "like" if validate_artifact is not None else "favorite"
+        created = False
+
+        def insert() -> dict[str, str | None]:
+            nonlocal created
+            candidate = self.conn.execute(
+                """SELECT source_video_sha256, artifact_path, scenario_keys_json
+                   FROM candidate_gifs WHERE candidate_id=?""", (candidate_id,),
+            ).fetchone()
+            if candidate is None:
+                raise LookupError(f"Candidate {candidate_id} not found")
+            path = (
+                validate_artifact(candidate["artifact_path"], supplied_path)
+                if validate_artifact is not None else supplied_path or ""
+            )
+            now = datetime.now(timezone.utc).isoformat()
+            event_id = f"prefevt_{uuid.uuid4().hex}"
+            # Legacy direct imports supplied a path for candidates without an
+            # artifact registration. Keep that contract out of the live API.
+            created = claim_favorite(
+                self.conn, candidate_id, path, event_id, now,
+                legacy_path_only=validate_artifact is None and not candidate["artifact_path"],
+            )
+            if created:
+                service._insert_feedback(
+                    event_id=event_id, target_type="candidate_gif", target_id=candidate_id,
+                    rating=rating, source_video_sha256=candidate["source_video_sha256"],
+                    scenario_keys=json.loads(candidate["scenario_keys_json"] or "[]") if rating == "like" else [],
+                    note="favorite" if rating == "like" else None,
+                    update_candidate_status=False, created_at=now,
+                )
+            return {"candidate_id": candidate_id, "status": "favorited", "full_path": path}
+
+        result = service._apply_review(key, ("favorite", candidate_id, supplied_path), insert)
+        if created:
+            service._best_effort_scoring_vector("candidate_gif", candidate_id, rating)
+            events._best_effort_enqueue_learning(self.conn)
+        return result, created
