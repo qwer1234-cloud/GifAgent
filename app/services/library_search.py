@@ -16,16 +16,17 @@ import re
 import sqlite3
 
 logger = logging.getLogger(__name__)
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
 
-from app.services.preference_memory import (
+from app.services.preference_types import (
     REQUIRED_EMBEDDING_DIM,
     REQUIRED_EMBEDDING_MODEL,
 )
+from app.services.workbench_reads import CLIP_FILTER, clip_vectors, id_batches
 from app.services.workbench_schema import (
     IndexHealth,
     RebuildReport,
@@ -117,8 +118,8 @@ class LibrarySearchService:
     ):
         self.conn = conn
         self.embedder = embedder
-        # Diagnostic from the most recent text ranking pass (v2 mode only).
-        self._fts_diagnostic: str | None = None
+        # Text ranking may fall back if FTS or embeddings are unavailable.
+        self._search_diagnostic: str | None = None
         apply_search_schema(conn)
 
     # ── public API ──────────────────────────────────────────────────────────
@@ -141,7 +142,7 @@ class LibrarySearchService:
         3. Without *text* the results are ordered by ``final_score DESC``
            then ``created_at DESC``.
         """
-        # Build exact-filter WHERE clause
+        self._search_diagnostic = None
         where, params = self._build_filter_where(query)
 
         # Check for empty result set from filters
@@ -155,19 +156,19 @@ class LibrarySearchService:
         if pre_total == 0:
             return SearchPage(items=[], total=0, limit=limit, offset=offset)
 
-        # Get ordered candidate IDs
+        page: Sequence[tuple[str, float | None]]
         if query.text.strip():
             ranked = self._rank_with_text(where, params, query.text)
+            total = len(ranked)
+            page = ranked[offset : offset + limit]
         else:
-            ranked = self._rank_without_text(where, params)
+            # Preserve Python slice semantics, including requests past the last page.
+            total = pre_total
+            start, stop, _ = slice(offset, offset + limit).indices(total)
+            page = self._rank_without_text(where, params, max(0, stop - start), start)
 
-        # Total is the number of ranked results (filters + text match)
-        total = len(ranked)
-
-        # Paginate
-        page = ranked[offset : offset + limit]
         page_ids = [cid for cid, _ in page]
-        score_map = {cid: sc for cid, sc in page}
+        score_map: dict[str, float | None] = {cid: sc for cid, sc in page}
 
         # Fetch full row data for page hits
         items = self._fetch_items(page_ids, score_map)
@@ -176,13 +177,13 @@ class LibrarySearchService:
         health = self.index_health()
         degraded = not health.complete
         diagnosis = health.diagnosis if degraded else None
-        if self._fts_diagnostic:
+        if self._search_diagnostic:
             # v2 reader problems must be visible, not silently swallowed.
             degraded = True
             diagnosis = (
-                f"{diagnosis}; {self._fts_diagnostic}"
+                f"{diagnosis}; {self._search_diagnostic}"
                 if diagnosis
-                else self._fts_diagnostic
+                else self._search_diagnostic
             )
 
         return SearchPage(
@@ -218,9 +219,8 @@ class LibrarySearchService:
 
         try:
             vectors_avail = self.conn.execute(
-                """SELECT COUNT(DISTINCT candidate_id)
-                   FROM candidate_vectors
-                   WHERE embedding_model=? AND embedding_dim=?""",
+                f"""SELECT COUNT(DISTINCT candidate_id)
+                   FROM candidate_vectors WHERE {CLIP_FILTER}""",
                 (REQUIRED_EMBEDDING_MODEL, REQUIRED_EMBEDDING_DIM),
             ).fetchone()[0]
         except sqlite3.OperationalError as exc:
@@ -254,169 +254,154 @@ class LibrarySearchService:
         )
 
     def rebuild_index(self, batch_size: int = 200, force: bool = False) -> RebuildReport:
-        """Resumable FTS5 index rebuild.
+        """Publish the FTS index and its (created_at, candidate_id) cursor together.
 
-        If *force* is True, or if the FTS index is empty while candidates
-        exist in the database (broken/stale state recovery), both the FTS
-        table and the state tracking row are cleared first for a full re-index.
+        Read up to *batch_size* candidates at a time. All batches share a
+        transaction so readers keep seeing the last good index until commit.
+        A savepoint also works on autocommit connections and inside a caller's
+        transaction.
         """
-        try:
-            fts_count = self.conn.execute("SELECT COUNT(*) FROM candidate_search_fts").fetchone()[0]
-        except sqlite3.OperationalError:
-            fts_count = 0
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
 
+        self.conn.execute("SAVEPOINT rebuild_fts")
+        failed = True
         try:
-            cand_count = self.conn.execute("SELECT COUNT(*) FROM candidate_gifs").fetchone()[0]
-        except sqlite3.OperationalError:
-            cand_count = 0
+            report = self._rebuild_fts(batch_size, force)
+            failed = bool(report.errors)
+            return report
+        finally:
+            # Some SQLite errors (e.g. SQLITE_FULL) abort the whole transaction.
+            if self.conn.in_transaction:
+                self._finish_fts_rebuild(failed, force)
 
-        # When force is requested, or when FTS is empty but candidates exist
-        # (broken state recovery), reset state and clear FTS.
-        if force or (cand_count > 0 and fts_count == 0):
-            try:
-                self.conn.execute("DELETE FROM candidate_search_fts")
-                self.conn.execute("DELETE FROM search_index_state")
-                self.conn.commit()
-            except sqlite3.OperationalError as exc:
-                logger.warning("Failed to reset FTS/state before rebuild: %s", exc)
+    def _finish_fts_rebuild(self, failed: bool, force: bool) -> None:
+        try:
+            if failed:
+                self.conn.execute("ROLLBACK TO rebuild_fts")
+                if force:
+                    # Both row errors and exceptions publishing the new cursor
+                    # must let a normal retry revisit earlier changed captions.
+                    self.conn.execute(
+                        "UPDATE search_index_state SET last_candidate_created_at=NULL WHERE id=1"
+                    )
+            self.conn.execute("RELEASE rebuild_fts")
+        except BaseException:
+            # A failed cursor invalidation or commit must not leak a savepoint.
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK TO rebuild_fts")
+                self.conn.execute("RELEASE rebuild_fts")
+            raise
+
+    def _rebuild_fts(self, batch_size: int, force: bool) -> RebuildReport:
+        state = self.conn.execute(
+            "SELECT last_candidate_id, last_candidate_created_at FROM search_index_state WHERE id=1"
+        ).fetchone()
+        last_id = state["last_candidate_id"] if state else None
+        last_ts = state["last_candidate_created_at"] if state else None
+        total = self.conn.execute("SELECT COUNT(*) FROM candidate_gifs").fetchone()[0]
+
+        resume = not force and total > 0 and last_id is not None and last_ts is not None
+        if resume:
+            # Each earlier candidate must have exactly one FTS row. Include
+            # orphans in COUNT(*) but not in the distinct matched ID count.
+            # Newer rows already indexed by the materializer are replaced below.
+            indexed, matched, expected = self.conn.execute(
+                """SELECT COUNT(*), COUNT(DISTINCT c.candidate_id),
+                          (SELECT COUNT(*) FROM candidate_gifs
+                           WHERE (created_at, candidate_id) <= (?1, ?2))
+                   FROM candidate_search_fts AS f
+                   LEFT JOIN candidate_gifs AS c ON c.candidate_id = f.candidate_id
+                   WHERE c.candidate_id IS NULL OR (c.created_at, c.candidate_id) <= (?1, ?2)""",
+                (last_ts, last_id),
+            ).fetchone()
+            resume = indexed == matched == expected
+
+        query = """SELECT candidate_id, vlm_summary_json, tags_json, source_video_path,
+                          artifact_path, preview_path, created_at FROM candidate_gifs"""
+        params: tuple[str, str] | tuple[()] = ()
+        if resume and last_id is not None and last_ts is not None:
+            query += " WHERE (created_at, candidate_id) > (?, ?)"
+            params = (last_ts, last_id)
+        rows = self.conn.execute(query + " ORDER BY created_at, candidate_id", params)
+        batch = rows.fetchmany(batch_size)
+        if not batch and resume:
+            return RebuildReport(
+                scanned=0, inserted=0, skipped=0, errors=0, last_candidate_id=last_id,
+            )
+
+        if resume:
+            # The materializer can already have indexed some new candidates.
+            # candidate_id is UNINDEXED in FTS5, so delete them in one scan.
+            self.conn.execute(
+                """DELETE FROM candidate_search_fts WHERE candidate_id IN (
+                       SELECT candidate_id FROM candidate_gifs
+                       WHERE (created_at, candidate_id) > (?, ?)
+                   )""",
+                params,
+            )
+        else:
+            self.conn.execute("DELETE FROM candidate_search_fts")
+            self.conn.execute("DELETE FROM search_index_state")
 
         scanned = 0
-        inserted = 0
-        skipped = 0
-        errors = 0
-        error_details: list[str] = []
-        batch_commits = 0
-        last_id: str | None = None
-        last_created_at: str | None = None
+        errors: list[str] = []
+        while batch:
+            for row in batch:
+                scanned += 1
+                try:
+                    summary = _parse_summary(row["vlm_summary_json"])
+                    tags = _safe_json_loads(row["tags_json"], [])
+                    tags_text = " ".join(str(t) for t in (tags or []) if t)
+                    source = (
+                        row["source_video_path"] or row["artifact_path"] or row["preview_path"] or ""
+                    )
+                    self.conn.execute(
+                        """INSERT INTO candidate_search_fts
+                           (candidate_id, summary, tags, source_path) VALUES (?, ?, ?, ?)""",
+                        (row["candidate_id"], summary, tags_text, source),
+                    )
+                except (TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
+                    # Never write another batch outside the savepoint if
+                    # SQLite aborted our transaction (e.g. SQLITE_FULL).
+                    if not self.conn.in_transaction:
+                        raise
+                    errors.append(f"{row['candidate_id']}: {exc}")
+            last = batch[-1]
+            batch = rows.fetchmany(batch_size)
 
-        state = self.conn.execute(
-            "SELECT last_candidate_id, last_candidate_created_at, indexed_count, total_count "
-            "FROM search_index_state WHERE id=1"
-        ).fetchone()
-
-        resume_after_id: str | None = None
-        resume_after_ts: str | None = None
-        if state is not None and state["last_candidate_id"] is not None:
-            resume_after_id = state["last_candidate_id"]
-            resume_after_ts = state["last_candidate_created_at"]
-
-        # Gather candidates that need indexing.
-        # Use (created_at, candidate_id) tuple comparison for correct resume.
-        if resume_after_id is not None and resume_after_ts is not None:
-            rows = self.conn.execute(
-                """SELECT candidate_id, vlm_summary_json, tags_json,
-                          source_video_path, artifact_path, preview_path,
-                          created_at
-                   FROM candidate_gifs
-                   WHERE (created_at, candidate_id) > (?, ?)
-                   ORDER BY created_at ASC, candidate_id ASC""",
-                (resume_after_ts, resume_after_id),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                """SELECT candidate_id, vlm_summary_json, tags_json,
-                          source_video_path, artifact_path, preview_path,
-                          created_at
-                   FROM candidate_gifs
-                   ORDER BY created_at ASC, candidate_id ASC"""
-            ).fetchall()
-
-        total_rows = len(rows)
-
-        # Bail early if there is nothing new to index.
-        if total_rows == 0:
-            if state is not None:
-                return RebuildReport(
-                    scanned=0, inserted=0, skipped=0, errors=0,
-                    error_details=[], batch_commits=0,
-                    last_candidate_id=state["last_candidate_id"],
-                )
+        if errors:
             return RebuildReport(
-                scanned=0, inserted=0, skipped=0, errors=0,
-                error_details=[], batch_commits=0,
-                last_candidate_id=None,
+                scanned=scanned, inserted=0, skipped=0, errors=len(errors),
+                error_details=errors, last_candidate_id=last_id,
             )
+        if not scanned:
+            return RebuildReport(scanned=0, inserted=0, skipped=0, errors=0)
 
-        for i, row in enumerate(rows):
-            candidate_id = row["candidate_id"]
-            scanned += 1
-            last_id = candidate_id
-            last_created_at = row["created_at"]
-
-            vlm = _safe_json_loads(row["vlm_summary_json"], {})
-            tags = _safe_json_loads(row["tags_json"], [])
-
-            summary = ""
-            if isinstance(vlm, dict):
-                summary = vlm.get("caption") or vlm.get("summary") or ""
-
-            tags_text = " ".join(str(t) for t in (tags or []) if t)
-            source_path = (
-                row["source_video_path"]
-                or row["artifact_path"]
-                or row["preview_path"]
-                or ""
-            )
-
-            try:
-                self.conn.execute(
-                    "DELETE FROM candidate_search_fts WHERE candidate_id = ?",
-                    (candidate_id,),
-                )
-                self.conn.execute(
-                    """INSERT INTO candidate_search_fts
-                       (candidate_id, summary, tags, source_path)
-                       VALUES (?, ?, ?, ?)""",
-                    (candidate_id, summary, tags_text, source_path),
-                )
-                inserted += 1
-            except Exception as exc:
-                errors += 1
-                error_details.append(f"{candidate_id}: {exc}")
-
-            # Commit batch
-            if (i + 1) % batch_size == 0 or i == total_rows - 1:
-                indexed_before = state["indexed_count"] if state is not None else 0
-                cumulative = indexed_before + inserted
-
-                self.conn.execute(
-                    """INSERT OR REPLACE INTO search_index_state
-                       (id, last_candidate_id, last_candidate_created_at,
-                        indexed_count, total_count, updated_at)
-                       VALUES (1, ?, ?, ?, ?, ?)""",
-                    (
-                        last_id,
-                        last_created_at,
-                        cumulative,
-                        total_rows,
-                        datetime.now(timezone.utc).isoformat(),
-                    ),
-                )
-                self.conn.commit()
-                batch_commits += 1
-
-        # If resume_after was set and there were no rows, that's fine --
-        # we just scanned 0 new rows.
+        self.conn.execute(
+            """INSERT OR REPLACE INTO search_index_state
+               (id, last_candidate_id, last_candidate_created_at, indexed_count, total_count, updated_at)
+               VALUES (1, ?, ?, ?, ?, ?)""",
+            (
+                last["candidate_id"], last["created_at"], total, total,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
         return RebuildReport(
-            scanned=scanned,
-            inserted=inserted,
-            skipped=skipped,
-            errors=errors,
-            error_details=error_details,
-            batch_commits=batch_commits,
-            last_candidate_id=last_id,
+            scanned=scanned, inserted=scanned, skipped=0, errors=0,
+            batch_commits=1, last_candidate_id=last["candidate_id"],
         )
 
     # ── internal helpers ──────────────────────────────────────────────────
 
-    def _build_filter_where(self, query: SearchQuery) -> tuple[str, list]:
+    def _build_filter_where(self, query: SearchQuery) -> tuple[str, list[str | float]]:
         """Build WHERE clause + params for exact filters.
 
         Returns ``(where_clause, params)`` for use with
         ``SELECT ... FROM candidate_gifs cg WHERE {where_clause}``.
         """
         clauses: list[str] = []
-        params: list[Any] = []
+        params: list[str | float] = []
 
         # Tags -- use json_each for correct JSON array matching
         if query.tags:
@@ -463,7 +448,7 @@ class LibrarySearchService:
         return where_clause, params
 
     def _rank_with_text(
-        self, where: str, params: list, text: str
+        self, where: str, params: list[str | float], text: str
     ) -> list[tuple[str, float]]:
         """Rank candidates matching *where* by FTS + optional vector score.
 
@@ -474,17 +459,12 @@ class LibrarySearchService:
 
         v2 = _fts_v2_enabled()
         fts_table = FTS_V2_TABLE if v2 else FTS_V1_TABLE
-        self._fts_diagnostic = None
-
-        # Get candidate_ids matching filters
-        filtered_ids = [
+        filtered_ids = {
             r["candidate_id"]
             for r in self.conn.execute(
-                f"SELECT cg.candidate_id FROM candidate_gifs cg WHERE {where} "
-                f"ORDER BY cg.candidate_id",
-                params,
-            ).fetchall()
-        ]
+                f"SELECT cg.candidate_id FROM candidate_gifs cg WHERE {where}", params,
+            )
+        }
 
         if not filtered_ids:
             return []
@@ -510,23 +490,24 @@ class LibrarySearchService:
             if v2:
                 # Opt-in v2 mode must surface the failure, not degrade
                 # silently to an empty result.
-                self._fts_diagnostic = "FTS v2 missing"
+                self._search_diagnostic = "FTS v2 missing"
             else:
-                self._fts_diagnostic = f"FTS query error: {exc}"
+                self._search_diagnostic = f"FTS query error: {exc}"
 
         # Compute vector similarity for filtered candidates
         vec_sims: dict[str, float] = {}
         if self.embedder is not None and fts_results:
             query_vec = self._get_query_vector(text)
             if query_vec is not None:
-                vec_sims = self._compute_similarities(list(fts_results.keys()), query_vec)
+                vec_sims = self._compute_similarities(list(fts_results), query_vec)
+                if len(vec_sims) < len(fts_results):
+                    self._search_diagnostic = "Some matching clips lack a usable embedding"
+            else:
+                self._search_diagnostic = "Query embedding unavailable, using text only"
 
         # Combine scores
         scored: list[tuple[str, float]] = []
-        for cid in filtered_ids:
-            if cid not in fts_results and cid not in vec_sims:
-                continue
-            fts_score = fts_results.get(cid, 0.0)
+        for cid, fts_score in fts_results.items():
             vec_score = vec_sims.get(cid, 0.0)
             if self.embedder is not None and vec_sims:
                 combined = 0.5 * fts_score + 0.5 * vec_score
@@ -539,7 +520,7 @@ class LibrarySearchService:
         return scored
 
     def _rank_without_text(
-        self, where: str, params: list,
+        self, where: str, params: list[str | float], limit: int, offset: int,
     ) -> list[tuple[str, float | None]]:
         """Rank candidates by ``final_score DESC``, then ``created_at DESC``.
 
@@ -551,8 +532,8 @@ class LibrarySearchService:
                 WHERE {where}
                 ORDER BY cg.final_score DESC NULLS LAST,
                          cg.created_at DESC,
-                         cg.candidate_id DESC""",
-            params,
+                         cg.candidate_id DESC LIMIT ? OFFSET ?""",
+            [*params, limit, offset],
         ).fetchall()
         return [(r["candidate_id"], r["final_score"]) for r in rows]
 
@@ -565,23 +546,21 @@ class LibrarySearchService:
         if not candidate_ids:
             return []
 
-        placeholders = ",".join("?" for _ in candidate_ids)
-        rows = self.conn.execute(
-            f"""SELECT cg.candidate_id, cg.preview_path, cg.source_video_path,
-                      cg.start_sec, cg.end_sec,
-                      cg.vlm_summary_json, cg.tags_json,
-                      cg.status, cg.created_at
-               FROM candidate_gifs cg
-               WHERE cg.candidate_id IN ({placeholders})
-               ORDER BY CASE cg.candidate_id
-                   {' '.join(f'WHEN ? THEN {i}' for i in range(len(candidate_ids)))}
-               END""",
-            candidate_ids + candidate_ids,
-        ).fetchall()
+        by_id: dict[str, sqlite3.Row] = {}
+        for placeholders, batch in id_batches(self.conn, candidate_ids):
+            rows = self.conn.execute(
+                f"""SELECT candidate_id, preview_path, source_video_path, start_sec, end_sec,
+                           vlm_summary_json, tags_json, status, created_at
+                    FROM candidate_gifs WHERE candidate_id IN ({placeholders})""",
+                batch,
+            )
+            by_id.update((row["candidate_id"], row) for row in rows)
 
         items: list[SearchResultItem] = []
-        for row in rows:
-            cid = row["candidate_id"]
+        for cid in candidate_ids:
+            row = by_id.get(cid)
+            if row is None:
+                continue
             items.append(
                 SearchResultItem(
                     candidate_id=cid,
@@ -604,8 +583,10 @@ class LibrarySearchService:
         if self.embedder is None:
             return None
         try:
-            vec = self.embedder(text)
-            return np.asarray(vec, dtype=np.float32)
+            vec = np.asarray(self.embedder(text), dtype=np.float32)
+            if vec.shape != (REQUIRED_EMBEDDING_DIM,) or not np.isfinite(vec).all():
+                return None
+            return vec
         except Exception:
             return None
 
@@ -620,18 +601,7 @@ class LibrarySearchService:
         scored; missing candidates are omitted from the result dict.
         """
         sims: dict[str, float] = {}
-        for cid in candidate_ids:
-            row = self.conn.execute(
-                """SELECT vector_blob FROM candidate_vectors
-                   WHERE candidate_id=?
-                     AND vector_type='clip'
-                     AND embedding_model=?
-                     AND embedding_dim=?""",
-                (cid, REQUIRED_EMBEDDING_MODEL, REQUIRED_EMBEDDING_DIM),
-            ).fetchone()
-            if row is None:
-                continue
-            vec = np.frombuffer(row["vector_blob"], dtype=np.float32)
+        for cid, vec in clip_vectors(self.conn, candidate_ids):
             # For normalized vectors, cosine similarity = dot product
             sim = float(np.dot(query_vec, vec))
             # Clamp to [0, 1] for safety

@@ -342,6 +342,30 @@ def test_build_training_snapshot_from_row_facts(tmp_path: Path):
         train_dev.setdefault(row["source_video_sha256"], set()).add("dev")
     assert all(len(v) == 1 for v in train_dev.values())
 
+    # A publication may predate detection of a bad capture. Even when all
+    # frozen bytes are intact, a new snapshot must honor the current status.
+    conn.executemany(
+        "UPDATE candidate_analysis_records SET capture_status=? WHERE preexport_key=?",
+        [("NEEDS_REPAIR", f"{0:064x}"), ("FAILED", f"{1:064x}")],
+    )
+    conn.execute("DELETE FROM candidate_analysis_publications WHERE candidate_id='cand-02'")
+    conn.commit()
+    later = build_training_snapshot(
+        conn, {"split_seed": 7, "final_holdout_source_videos": [holdout_source]}, tmp_path / "snapshots"
+    )
+    filtered = json.loads((Path(later.snapshot_dir) / "manifest.json").read_text(encoding="utf-8"))
+    assert {row["candidate_id"]: row["reason"] for row in filtered["exclusions"]} == {
+        "cand-00": "capture_needs_repair",
+        "cand-01": "capture_failed",
+        "cand-02": "publication_link_missing",
+    }
+    assert {
+        r["candidate_id"]
+        for role in ("train_rows", "development_rows", "holdout_rows", "reference_rows")
+        for r in filtered[role]
+    } == {"cand-03", "cand-04", "cand-05"}
+    assert json.loads((Path(snapshot.snapshot_dir) / "manifest.json").read_text(encoding="utf-8")) == manifest
+
 
 # ── Task 0 regression (R6): source roles recomputed from row facts ──────────
 
@@ -359,7 +383,8 @@ def test_manifest_rows_must_match_declared_source_roles():
     assert "source_role_mismatch" in validate_training_manifest(manifest)
 
 
-def test_ambiguous_publication_fails_closed(tmp_path: Path):
+@pytest.mark.parametrize("first_status", ["CAPTURED", "NEEDS_REPAIR"])
+def test_ambiguous_publication_fails_closed(tmp_path: Path, first_status):
     """P2 remediation: a candidate linked to multiple analysis records has
     ambiguous baseline/window provenance and is excluded, never guessed."""
     import sqlite3 as _sqlite3
@@ -406,6 +431,10 @@ def test_ambiguous_publication_fails_closed(tmp_path: Path):
             (f"pub-{record_index}", persisted.record_id, cid, f"{record_index:064x}"),
         )
         if record_index == 0:
+            conn.execute(
+                "UPDATE candidate_analysis_records SET capture_status=? WHERE record_id=?",
+                (first_status, persisted.record_id),
+            )
             conn.execute(
                 "INSERT INTO curve_features (candidate_id, feature_version, "
                 "availability, features_json, extractor_sha256, artifact_sha256, wall_clock_ms) "

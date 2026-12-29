@@ -97,6 +97,87 @@ def _insert_vector(
     conn.commit()
 
 
+def test_existing_library_gets_a_reusable_clip_coverage_index_without_rewriting_vectors():
+    from contextlib import closing
+    from app.services.library_search import LibrarySearchService
+    from app.services.preference_schema import apply_preference_schema
+
+    index = "idx_candidate_vectors_clip_coverage"
+    with closing(_conn()) as db:
+        db.execute(f"DROP INDEX IF EXISTS {index}")
+        for cid in ("ready", "profile", "short"):
+            _insert_candidate(db, cid)
+            _insert_vector(db, cid)
+        db.execute("UPDATE candidate_vectors SET vector_type='preference' WHERE candidate_id='profile'")
+        db.execute("UPDATE candidate_vectors SET vector_blob=x'01' WHERE candidate_id='short'")
+        db.commit()
+        snapshot = "SELECT * FROM candidate_vectors ORDER BY candidate_id"
+        before = db.execute(snapshot).fetchall()
+        svc = LibrarySearchService(db)
+        assert svc.index_health().vectors_available == 1
+
+        db.execute("BEGIN")
+        apply_preference_schema(db)
+        assert index in {r["name"] for r in db.execute("PRAGMA index_list(candidate_vectors)")}
+        db.rollback()
+        assert index not in {r["name"] for r in db.execute("PRAGMA index_list(candidate_vectors)")}
+
+        apply_preference_schema(db)
+        apply_preference_schema(db)
+        assert db.execute(snapshot).fetchall() == before
+        statements = []
+        db.set_trace_callback(statements.append)
+        assert svc.index_health().vectors_available == 1
+        db.set_trace_callback(None)
+        coverage, = [s for s in statements if "FROM candidate_vectors" in s]
+        plan = db.execute("EXPLAIN QUERY PLAN " + coverage).fetchall()
+        assert any(index in row["detail"] for row in plan), [row["detail"] for row in plan]
+        db.execute("DELETE FROM candidate_vectors WHERE candidate_id='ready'")
+        assert svc.index_health().vectors_available == 0
+
+
+def test_incompatible_retrieval_blobs_do_not_mask_lexical_results():
+    from contextlib import closing
+    from app.services.library_search import LibrarySearchService
+    from app.services.workbench_reads import clip_vectors
+
+    with closing(_conn()) as db:
+        for cid in ("good", "short", "invalid", "scoring"):
+            _insert_candidate(db, cid, vlm_summary_json='{"caption":"morning"}')
+            _index_candidate(db, cid)
+            _insert_vector(db, cid)
+        db.execute("UPDATE candidate_vectors SET vector_blob=x'01' WHERE candidate_id='short'")
+        db.execute("UPDATE candidate_vectors SET vector_blob=? WHERE candidate_id='invalid'",
+                   (np.full(768, np.nan, dtype=np.float32).tobytes(),))
+        db.execute("UPDATE candidate_vectors SET vector_type='preference' WHERE candidate_id='scoring'")
+        db.commit()
+
+        ids = ["invalid", "short", "good", "scoring"]
+        assert list(dict(clip_vectors(db, ids))) == ["good"]
+        svc = LibrarySearchService(db, embedder=_stub_embedder)
+        page = svc.search(SearchQuery(text="morning"))
+        assert page.total == 4 and page.degraded
+        assert all(np.isfinite(item.score) for item in page.items)
+        assert svc.index_health().vectors_available == 2
+
+
+@pytest.mark.parametrize("query_vector", [[1.0], [], [float("nan")] * 768], ids=["short", "empty", "nan"])
+def test_bad_query_vector_returns_text_results_with_a_visible_diagnostic(query_vector):
+    from contextlib import closing
+    from app.services.library_search import LibrarySearchService
+
+    with closing(_conn()) as db:
+        _insert_candidate(db, "hit", vlm_summary_json='{"caption":"evening"}')
+        _index_candidate(db, "hit")
+        _insert_vector(db, "hit")
+        query = SearchQuery(text="evening")
+        svc = LibrarySearchService(db, embedder=lambda _: query_vector)
+        result = svc.search(query)
+        assert result.items == LibrarySearchService(db).search(query).items
+        assert result.degraded and "embedding" in result.diagnosis
+        assert not svc.search(SearchQuery()).degraded
+
+
 def _stub_embedder(text: str) -> list[float]:
     """Return a deterministic embedding based on text hash."""
     rng = np.random.default_rng(hash(text) & 0xFFFFFFFF)

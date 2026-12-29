@@ -128,7 +128,7 @@ def learning_policy_from_config() -> tuple[bool, dict[str, Any]]:
 
 def _effective_event_watermark(conn: sqlite3.Connection) -> tuple[str, dict[str, int]]:
     """Hash the current effective scoring-event set and count classes."""
-    from app.services.preference_events import load_latest_scoring_events
+    from app.services.scoring_events import load_latest_scoring_events
 
     previous_factory = conn.row_factory
     conn.row_factory = sqlite3.Row
@@ -181,7 +181,7 @@ def collect_learning_stats(
 ) -> dict[str, Any]:
     """Compute real eligibility stats from events since the last success."""
     _ = policy  # thresholds are applied by learning_eligibility
-    from app.services.preference_events import load_latest_scoring_events
+    from app.services.scoring_events import load_latest_scoring_events
 
     previous_factory = conn.row_factory
     conn.row_factory = sqlite3.Row

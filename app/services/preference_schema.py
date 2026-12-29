@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+# SQLite can use the partial index only when the lookup implies this predicate.
+CLIP_COVERAGE_FILTER = """vector_type='clip' AND typeof(vector_blob)='blob'
+                          AND length(vector_blob)=4*embedding_dim"""
+
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -23,8 +30,29 @@ def _ensure_columns(
 # ── core schema ──────────────────────────────────────────────────────────────
 
 
+@contextmanager
+def _migration(conn: sqlite3.Connection, name: str) -> Iterator[None]:
+    """A named savepoint owns only this upgrade, never its caller's transaction."""
+    conn.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+    except BaseException:
+        # Some SQLite errors abort the entire transaction. Otherwise ROLLBACK
+        # TO keeps the savepoint (and possibly the writer lock) until RELEASE.
+        if conn.in_transaction:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+            conn.execute(f"RELEASE SAVEPOINT {name}")
+        raise
+
+
 def apply_preference_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+    with _migration(conn, "preference_schema_upgrade"):
+        _apply_preference_schema(conn)
+
+
+def _apply_preference_schema(conn: sqlite3.Connection) -> None:
+    ddl = (
         """
         CREATE TABLE IF NOT EXISTS curve_features (
             candidate_id TEXT NOT NULL,
@@ -164,6 +192,13 @@ def apply_preference_schema(conn: sqlite3.Connection) -> None:
                 CHECK(event_kind IN ('feedback','correction')),
             supersedes_event_id TEXT
         );
+
+        -- Independent of event history: even an empty undo needs a durable reply.
+        CREATE TABLE IF NOT EXISTS preference_action_receipts (
+            key_hash TEXT PRIMARY KEY,
+            request_hash TEXT NOT NULL,
+            response_json TEXT NOT NULL
+        ) WITHOUT ROWID;
 
         CREATE TABLE IF NOT EXISTS preference_profile_builds (
             profile_version TEXT PRIMARY KEY,
@@ -314,6 +349,17 @@ def apply_preference_schema(conn: sqlite3.Connection) -> None:
         """
     )
 
+    # executescript() would commit the caller's pending changes and discard
+    # the savepoint. Execute each complete statement within the same upgrade.
+    statement = ""
+    for line in ddl.splitlines(keepends=True):
+        statement += line
+        if ";" in line and sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise RuntimeError("Incomplete preference schema statement")
+
     # Phase 2 backward-compat: add columns that older schemas may lack.
     gif_columns = _column_names(conn, "candidate_gifs")
     for column, ddl in (
@@ -344,11 +390,14 @@ def apply_preference_schema(conn: sqlite3.Connection) -> None:
             ("source_text_hash", "TEXT"),
         ),
     )
+    conn.execute(
+        f"""CREATE INDEX IF NOT EXISTS idx_candidate_vectors_clip_coverage
+            ON candidate_vectors(embedding_model, embedding_dim, candidate_id)
+            WHERE {CLIP_COVERAGE_FILTER}"""
+    )
     _migrate_vector_exclusions(conn)
     _migrate_curve_model_columns(conn)
     _migrate_learning_job_columns(conn)
-
-    conn.commit()
 
 
 # ── Phase 3 migration ────────────────────────────────────────────────────────
@@ -373,12 +422,7 @@ def _migrate_preference_events(conn: sqlite3.Connection) -> None:
 
     old_count = conn.execute("SELECT COUNT(*) FROM preference_events").fetchone()[0]
 
-    # Use a transaction wrapping individual execute() calls rather than
-    # executescript(), because executescript() implicitly commits any
-    # pending SAVEPOINT before running, defeating our rollback plan.
-    conn.execute("SAVEPOINT preference_events_migration")
-
-    try:
+    with _migration(conn, "preference_events_migration"):
         conn.execute(
             """CREATE TABLE preference_events_new (
                 event_id TEXT PRIMARY KEY,
@@ -430,14 +474,14 @@ def _migrate_preference_events(conn: sqlite3.Connection) -> None:
         orphan_rows = conn.execute(
             """SELECT COUNT(*) FROM preference_events_new e
                WHERE e.target_type = 'candidate_gif'
-                 AND e.target_id NOT IN (
-                     SELECT candidate_id FROM candidate_gifs
+                 AND NOT EXISTS (
+                     SELECT 1 FROM candidate_gifs c WHERE c.candidate_id=e.target_id
                  )"""
         ).fetchone()[0]
         if orphan_rows:
             raise RuntimeError(
-                f"Migration found {orphan_rows} orphaned candidate_gif "
-                f"references — refusing to proceed."
+                f"偏好库升级已中止，{orphan_rows} 条历史反馈缺少对应候选。"
+                "请保留原库及其旁文件，使用同时包含候选与反馈的一致备份恢复后重试。"
             )
 
         # Swap tables.
@@ -451,12 +495,6 @@ def _migrate_preference_events(conn: sqlite3.Connection) -> None:
             """CREATE INDEX IF NOT EXISTS idx_preference_events_video
                ON preference_events(source_video_sha256, created_at)"""
         )
-
-        conn.execute("RELEASE SAVEPOINT preference_events_migration")
-
-    except BaseException:
-        conn.execute("ROLLBACK TO SAVEPOINT preference_events_migration")
-        raise
 
 
 def _migrate_vector_exclusions(conn: sqlite3.Connection) -> None:
@@ -480,8 +518,7 @@ def _migrate_vector_exclusions(conn: sqlite3.Connection) -> None:
         if pk_cols == ["candidate_id", "embedding_model"]:
             return
 
-    conn.execute("SAVEPOINT vector_exclusions_migration")
-    try:
+    with _migration(conn, "vector_exclusions_migration"):
         conn.execute(
             """CREATE TABLE candidate_vector_exclusions_new (
                 candidate_id TEXT NOT NULL,
@@ -516,10 +553,6 @@ def _migrate_vector_exclusions(conn: sqlite3.Connection) -> None:
             "ALTER TABLE candidate_vector_exclusions_new "
             "RENAME TO candidate_vector_exclusions"
         )
-        conn.execute("RELEASE SAVEPOINT vector_exclusions_migration")
-    except BaseException:
-        conn.execute("ROLLBACK TO SAVEPOINT vector_exclusions_migration")
-        raise
 
 
 # ── learning job epoch-time migration ───────────────────────────────────────

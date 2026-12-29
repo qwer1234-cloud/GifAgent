@@ -357,6 +357,29 @@ def test_batch_rejects_non_list_vector(monkeypatch):
     assert excinfo.value.retryable is False
 
 
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+@pytest.mark.parametrize(
+    "bad",
+    [None, True, "0.5", ["private"], float("nan"), float("inf"), -float("inf"), 1e40, 10**400],
+    ids=["null", "bool", "string", "nested", "nan", "inf", "negative-inf", "overflow", "huge-int"],
+)
+def test_embedding_rejects_invalid_coordinates_without_retry(monkeypatch, batch, bad):
+    runtime = _patch_runtime(monkeypatch, _runtime_config(embedding_dim=2, retry_attempts=3))
+    vectors = [[1, 0], [bad, 1]] if batch else [[bad, 1]]
+    monkeypatch.setattr(
+        embedding.httpx, "post", lambda *a, **kw: _fake_response({"embeddings": vectors})
+    )
+
+    with pytest.raises(ollama_runtime.EmbeddingRuntimeError, match="finite float32") as exc:
+        if batch:
+            embedding.compute_text_embeddings_batch(["first", "second"])
+        else:
+            embedding.compute_text_embedding("first")
+    assert exc.value.retryable is False
+    assert runtime["count"] == 1
+    assert "private" not in str(exc.value)
+
+
 def test_single_embedding_routes_through_runtime(monkeypatch):
     captured = {}
 

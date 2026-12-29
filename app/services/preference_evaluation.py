@@ -387,7 +387,6 @@ class PreferenceEvaluationService:
         # ---- Partition holdout judgments by rating --------------------------
         holdout_liked: set[str] = set()
         holdout_disliked: set[str] = set()
-        holdout_neutral: set[str] = set()
 
         for cid, judgment in holdout_judgments.items():
             rating = judgment["rating"]
@@ -395,8 +394,6 @@ class PreferenceEvaluationService:
                 holdout_liked.add(cid)
             elif rating == "dislike":
                 holdout_disliked.add(cid)
-            elif rating == "neutral":
-                holdout_neutral.add(cid)
 
         # ---- Like@20 --------------------------------------------------------
         liked_in_top20 = sum(1 for cid in top_20_ids if cid in holdout_liked)
@@ -408,7 +405,7 @@ class PreferenceEvaluationService:
         disliked_in_top20 = sum(
             1 for cid in top_20_ids if cid in holdout_disliked
         )
-        dislike_at_20 = disliked_in_top20 / 20.0 if top_20_ids else 0.0
+        dislike_at_20 = disliked_in_top20 / 20.0
 
         # ---- NDCG@20 --------------------------------------------------------
         ndcg_at_20 = self._compute_ndcg_at_20(

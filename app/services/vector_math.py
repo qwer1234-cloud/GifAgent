@@ -7,20 +7,32 @@ from collections.abc import Sequence
 import numpy as np
 
 _UNIT_NORM_TOL = 1e-5
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+_FLOAT32_TINY = float(np.finfo(np.float32).tiny)
+
+
+def _norm_input(arr: np.ndarray) -> np.ndarray:
+    """Keep the original float32 arithmetic unless squaring risks losing the norm."""
+    peak = float(np.max(np.abs(arr), initial=0.0))
+    # Bound the sum of squares in Python float, with headroom for rounding.
+    # A promoted array also keeps the divisor representable for huge vectors.
+    if peak > 0 and (peak * peak < _FLOAT32_TINY or peak * peak * arr.size >= _FLOAT32_MAX / 2):
+        return arr.astype(np.float64)
+    return arr
 
 
 def l2_normalize(vec: np.ndarray | Sequence[float]) -> np.ndarray:
     """Return a float32 unit vector. A zero vector is returned unchanged."""
-    arr = np.array(vec, dtype=np.float32, copy=True).reshape(-1)
-    norm = float(np.linalg.norm(arr))
+    arr = _norm_input(np.array(vec, dtype=np.float32, copy=True).reshape(-1))
+    norm = np.linalg.norm(arr)
     if norm > 0:
-        arr /= np.float32(norm)
-    return arr
+        arr /= norm
+    return arr.astype(np.float32, copy=False)
 
 
 def is_unit_vector(vec: np.ndarray | Sequence[float], *, tol: float = _UNIT_NORM_TOL) -> bool:
     arr = np.asarray(vec, dtype=np.float32).reshape(-1)
-    norm = float(np.linalg.norm(arr))
+    norm = float(np.linalg.norm(_norm_input(arr)))
     if norm == 0.0:
         return True
     return abs(norm - 1.0) <= tol

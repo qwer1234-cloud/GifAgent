@@ -55,3 +55,9 @@ data/token_sprint/
 /.mimosa/hook-state/
 /.mimosa/hook-status/
 /.mimosa/reports/
+# Local verified backups and packaging transaction evidence; never auto-clean.
+.packaging/
+.gifagent-runtime.lock
+
+# Optional Node dependencies for isolated browser verification.
+/node_modules/

@@ -28,6 +28,9 @@ QUALIFICATION_CONFIG = ProfileBuildConfig(
 )
 
 
+pytestmark = pytest.mark.usefixtures("qualification_embeddings")
+
+
 def _unit_vector(seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed)
     vec = rng.random(768).astype(np.float32)

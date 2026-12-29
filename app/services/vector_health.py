@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
-from app.services.preference_events import load_latest_scoring_events
+from app.services.scoring_events import load_latest_scoring_events
 from app.services.preference_types import VectorExclusion
 
 
@@ -33,7 +33,7 @@ def inspect_vector_health(
     candidate IDs, and any explicit exclusions recorded in the
     ``candidate_vector_exclusions`` table for *model*.
     """
-    from app.services.preference_memory import REQUIRED_EMBEDDING_DIM
+    from app.services.preference_types import REQUIRED_EMBEDDING_DIM
 
     total = conn.execute(
         "SELECT COUNT(*) FROM candidate_gifs"

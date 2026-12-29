@@ -6,7 +6,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.db import get_connection
@@ -54,7 +54,7 @@ def list_profiles():
 
 
 @router.post("/profiles/build")
-def trigger_build(body: BuildRequest | None = Body(default=None)):
+def trigger_build(body: BuildRequest | None = None):
     """Trigger a profile build. Returns ProfileBuildResult."""
     conn = get_connection()
     try:
@@ -134,7 +134,7 @@ class PreviewRequest(BaseModel):
 
 
 @router.post("/profiles/preview")
-def preview_profile_endpoint(body: PreviewRequest | None = Body(default=None)):
+def preview_profile_endpoint(body: PreviewRequest | None = None):
     """Preview whether a profile build would pass all gates.
 
     Returns gate reasons, metrics, and the computed profile_version --

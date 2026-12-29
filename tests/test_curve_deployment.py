@@ -26,6 +26,9 @@ from tests.test_curve_preference_qualification import (  # noqa: F401
 )
 
 
+pytestmark = pytest.mark.usefixtures("qualification_embeddings")
+
+
 def _promoted_fixture(tmp_path: Path) -> tuple[sqlite3.Connection, Path, str]:
     """A PUBLISHED model plus its verified qualification bundle directory.
 

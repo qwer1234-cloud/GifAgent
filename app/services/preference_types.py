@@ -4,6 +4,10 @@ from dataclasses import dataclass
 from typing import Literal, TypedDict
 from collections.abc import Sequence
 
+# Shared defaults for stored clip vectors and preference profiles.
+REQUIRED_EMBEDDING_MODEL = "nomic-embed-text:latest"
+REQUIRED_EMBEDDING_DIM = 768
+
 # Phase 3: expanded rating set includes "favorite".
 FeedbackRating = Literal["like", "dislike", "neutral", "skip", "quality_reject", "favorite"]
 EventKind = Literal["feedback", "correction"]

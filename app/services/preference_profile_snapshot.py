@@ -25,12 +25,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.services.preference_memory import (
-    REQUIRED_EMBEDDING_DIM,
-    REQUIRED_EMBEDDING_MODEL,
     PreferenceMemoryService,
     evaluate_profile_gates,
 )
-from app.services.preference_types import ProfileBuildConfig
+from app.services.preference_types import (
+    REQUIRED_EMBEDDING_DIM,
+    REQUIRED_EMBEDDING_MODEL,
+    ProfileBuildConfig,
+)
 
 SNAPSHOT_KIND = "preference-profile-snapshot-v1"
 
@@ -165,27 +167,21 @@ def _consumed_vector_records(
 ) -> list[dict[str, object]]:
     if not target_ids:
         return []
-    placeholders = ",".join(f":tid{i}" for i in range(len(target_ids)))
-    params: dict[str, object] = {
-        f"tid{i}": tid for i, tid in enumerate(target_ids)
-    }
-    params["embedding_model"] = embedding_model
-    params["embedding_dim"] = embedding_dim
     previous_factory = conn.row_factory
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
-            f"""
+            """
             SELECT candidate_id, embedding_model, embedding_dim, vector_blob,
                    source_text_hash, text_schema_version
             FROM candidate_vectors
             WHERE vector_type = 'clip'
-              AND embedding_model = :embedding_model
-              AND embedding_dim = :embedding_dim
-              AND candidate_id IN ({placeholders})
+              AND embedding_model = ?
+              AND embedding_dim = ?
+              AND candidate_id IN (SELECT value FROM json_each(?))
             ORDER BY candidate_id ASC
             """,
-            params,
+            (embedding_model, embedding_dim, json.dumps(target_ids)),
         ).fetchall()
     finally:
         conn.row_factory = previous_factory

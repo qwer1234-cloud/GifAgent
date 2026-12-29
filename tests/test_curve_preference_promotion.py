@@ -23,6 +23,9 @@ from tests.test_curve_preference_qualification import (  # noqa: F401
 )
 
 
+pytestmark = pytest.mark.usefixtures("qualification_embeddings")
+
+
 @pytest.fixture
 def qualified_run(tmp_path: Path) -> tuple[Path, Path]:
     db_path = _file_source_db(tmp_path)

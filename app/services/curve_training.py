@@ -180,17 +180,28 @@ def _collect_samples(
 
         record = conn.execute(
             "SELECT preexport_key, start_us, end_us, anchor_us, capture_version, "
-            "payload_path, payload_sha256, source_video_sha256 "
+            "payload_path, payload_sha256, source_video_sha256, capture_status "
             "FROM candidate_analysis_records WHERE record_id = ?",
             (record_id,),
         ).fetchone()
         if record is None:
             exclude("capture_record_missing")
             continue
+        # A once-valid publication can survive later discovery of damage.
+        # Check after counting all links so ambiguity remains a hard failure.
+        if record[8] != "CAPTURED":
+            exclude({
+                "NEEDS_REPAIR": "capture_needs_repair",
+                "FAILED": "capture_failed",
+            }.get(record[8], "capture_status_invalid"))
+            continue
 
         payload, payload_error = _load_capture_payload(record)
         if payload is None:
             exclude(payload_error)
+            continue
+        if payload.get("capture_status", "CAPTURED") != "CAPTURED":
+            exclude("capture_status_invalid")
             continue
         baseline = payload.get("baseline_score")
         if isinstance(baseline, bool) or not isinstance(baseline, (int, float)):
@@ -338,7 +349,7 @@ def build_training_snapshot(
     frozen per-source split seed. Re-encoded or lineage-related rows of the
     same source always share one role.
     """
-    from app.services.preference_events import load_latest_scoring_events
+    from app.services.scoring_events import load_latest_scoring_events
 
     pol: dict[str, Any] = {
         "split_seed": DEFAULT_SPLIT_SEED,

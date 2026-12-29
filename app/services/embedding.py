@@ -184,6 +184,25 @@ def _post_with_retries(
     ) from last_error
 
 
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _validate_embedding_vector(vector: object, expected_dim: int | None) -> None:
+    """Require JSON numbers that stay finite in the float32 consumers."""
+    if not isinstance(vector, list) or not vector:
+        raise ValueError("embedding must be a non-empty list")
+    if expected_dim is not None and len(vector) != expected_dim:
+        raise ValueError(
+            f"embedding_dim mismatch: got {len(vector)}, expected {expected_dim}"
+        )
+    # Check before casting: NumPy silently converts null to NaN and bool to 0/1.
+    if any(
+        type(value) not in (int, float) or not -_FLOAT32_MAX <= value <= _FLOAT32_MAX
+        for value in vector
+    ):
+        raise ValueError("embedding must contain only finite float32 numbers")
+
+
 def _ollama_embed(text: str, model: Optional[str] = None) -> List[float]:
     """Call Ollama /api/embed. Returns a list of floats.
 
@@ -206,13 +225,7 @@ def _ollama_embed(text: str, model: Optional[str] = None) -> List[float]:
             )
             raise ValueError(f"expected 1 embedding, got {got}")
         vector = embeddings[0]
-        if not isinstance(vector, list) or not vector:
-            raise ValueError("embedding must be a non-empty list")
-        if model == EMBED_TEXT_MODEL and len(vector) != config.embedding_dim:
-            raise ValueError(
-                f"embedding_dim mismatch: got {len(vector)}, "
-                f"expected {config.embedding_dim}"
-            )
+        _validate_embedding_vector(vector, config.embedding_dim if model == EMBED_TEXT_MODEL else None)
         return vector
 
     return _post_with_retries(
@@ -275,13 +288,7 @@ def compute_text_embeddings_batch(texts: List[str]) -> List[List[float]]:
                 f"expected {len(texts)} embeddings, got {len(embeddings)}"
             )
         for vector in embeddings:
-            if not isinstance(vector, list) or not vector:
-                raise ValueError("each embedding must be a non-empty list")
-            if len(vector) != config.embedding_dim:
-                raise ValueError(
-                    f"embedding_dim mismatch: got {len(vector)}, "
-                    f"expected {config.embedding_dim}"
-                )
+            _validate_embedding_vector(vector, config.embedding_dim)
         return embeddings
 
     return _post_with_retries(

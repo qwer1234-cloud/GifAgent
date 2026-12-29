@@ -5,8 +5,11 @@ from typing import Any
 
 _config: dict[str, Any] = {}
 
-def load_config(path: str = "configs/models.yaml") -> dict[str, Any]:
+def load_config(path: str | None = None) -> dict[str, Any]:
     global _config
+    if path is None:
+        # Explicit reloads must honor the same runtime as the initial import.
+        path = os.environ.get("GIFAGENT_CONFIG", "configs/models.yaml")
     with open(path, "r", encoding="utf-8") as f:
         _config = yaml.safe_load(f)
     return _config

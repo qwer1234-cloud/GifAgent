@@ -1,11 +1,9 @@
 """W1 regression lock: FTS rebuild must force a full reinsert on the snapshot.
 
-Locks the snapshot rebuild contract (implementation plan "Snapshot rebuild
-contract (lock)"): ``LibrarySearchService.rebuild_index()`` resumes
-incrementally from ``search_index_state.last_candidate_id``, so a database in
-the "FTS empty but state complete" state would be skipped entirely
-(``scanned=0``). ``force_rebuild_fts`` must delete both ``candidate_search_fts``
-and ``search_index_state`` before rebuilding, and the three counts must agree
+Ordinary rebuilds repair an empty index even with a stale completion cursor.
+Snapshots also have to discard orphaned entries in nonempty indexes.
+``force_rebuild_fts`` must clear both ``candidate_search_fts`` and
+``search_index_state`` before rebuilding, and the three counts must agree
 with ``candidate_gifs``.
 
 The CLI tests build their own minimal source SQLite files under ``tmp_path``;
@@ -21,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from app.services.library_search import LibrarySearchService
 from app.services.workbench_schema import RebuildReport, apply_search_schema
 from scripts.token_sprint.snapshot_library import (
     GuiBusyError,
@@ -138,25 +137,36 @@ def _write_sprint_root(sprint_root: Path, source_db: Path) -> None:
 
 
 class TestRebuildContract:
-    def test_rebuild_without_clear_skips_when_state_complete(self):
-        """Contrast path: plain rebuild_index() must NOT repopulate the FTS."""
+    def test_rebuild_repairs_empty_fts_with_complete_state(self):
         conn = _conn()
         rows = _seed(conn)
         _mark_state_complete(conn, rows)
         assert _fts_count(conn) == 0
 
-        from app.services.library_search import LibrarySearchService
-
         report = LibrarySearchService(conn).rebuild_index()
-        assert report.scanned == 0
-        assert report.inserted == 0
-        assert _fts_count(conn) == 0  # still empty: the regression we lock against
+        assert report.errors == 0
+        assert report.scanned == report.inserted == _fts_count(conn) == len(rows)
 
-    def test_force_rebuild_repopulates_empty_fts_with_complete_state(self):
+    @pytest.mark.parametrize("with_orphan", [False, True], ids=["empty", "orphan"])
+    def test_force_rebuild_repopulates_fts_with_complete_state(self, monkeypatch, with_orphan):
         conn = _conn()
         rows = _seed(conn, n=5)
         _mark_state_complete(conn, rows)
-        assert _fts_count(conn) == 0
+        if with_orphan:
+            conn.execute(
+                "INSERT INTO candidate_search_fts (candidate_id, summary) VALUES ('orphan', 'stale')"
+            )
+            conn.commit()
+
+        # Empty-index recovery can mask a missed cursor reset in the snapshot code.
+        rebuild = LibrarySearchService.rebuild_index
+
+        def check_then_rebuild(service):
+            assert _fts_count(service.conn) == 0
+            assert service.conn.execute("SELECT * FROM search_index_state").fetchone() is None
+            return rebuild(service)
+
+        monkeypatch.setattr(LibrarySearchService, "rebuild_index", check_then_rebuild)
 
         report = force_rebuild_fts(conn)
 
@@ -169,6 +179,8 @@ class TestRebuildContract:
         ).fetchone()[0]
         candidate_rows = conn.execute("SELECT COUNT(*) FROM candidate_gifs").fetchone()[0]
         assert _fts_count(conn) == fts_ids == candidate_rows == 5
+        actual_ids = {r[0] for r in conn.execute("SELECT candidate_id FROM candidate_search_fts")}
+        assert actual_ids == {candidate_id for candidate_id, _ in rows}
 
     def test_force_rebuild_raises_on_error_report(self, monkeypatch):
         conn = _conn()

@@ -1,7 +1,9 @@
 import logging
 import os
 import sqlite3
+from contextlib import closing
 from app.config import get
+from app.runtime_lock import connect_database
 
 logger = logging.getLogger(__name__)
 
@@ -9,15 +11,19 @@ DB_PATH = get("database.path", "data/library.db")
 
 def get_connection() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = connect_database(DB_PATH, timeout=30)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
     return conn
 
-def init_db(apply_preference: bool = False):
-    conn = get_connection()
+def init_db(apply_preference: bool = False) -> None:
+    with closing(get_connection()) as conn:
+        _init_schema(conn, apply_preference)
+
+
+def _init_schema(conn: sqlite3.Connection, apply_preference: bool) -> None:
     conn.executescript('''
         CREATE TABLE IF NOT EXISTS media (
             media_id TEXT PRIMARY KEY,
@@ -151,16 +157,24 @@ def init_db(apply_preference: bool = False):
     apply_search_schema(conn)
     apply_collections_schema(conn)
     try:
-        cand_count = conn.execute("SELECT COUNT(*) FROM candidate_gifs").fetchone()[0]
-        fts_count = conn.execute("SELECT COUNT(*) FROM candidate_search_fts").fetchone()[0]
-        if cand_count > 0 and fts_count == 0:
+        # Base-only callers can open either a fresh media DB or an existing library.
+        candidate_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_gifs' COLLATE NOCASE"
+        ).fetchone()
+        if (
+            candidate_table
+            and conn.execute("SELECT 1 FROM candidate_gifs LIMIT 1").fetchone()
+            and not conn.execute("SELECT 1 FROM candidate_search_fts LIMIT 1").fetchone()
+        ):
             from app.services.library_search import LibrarySearchService
 
             report = LibrarySearchService(conn).rebuild_index(force=True)
-            logger.info("Auto-healed empty FTS index: %s candidates indexed", report.inserted)
+            if report.errors:
+                logger.warning("Auto FTS rebuild failed in init_db: %s errors", report.errors)
+            else:
+                logger.info("Auto-healed empty FTS index: %s candidates indexed", report.inserted)
     except Exception as exc:
         logger.warning("Auto FTS rebuild check failed in init_db: %s", exc)
-    conn.close()
 
 def _migrate(conn):
     """Add columns missing from older schema versions, then add their indexes."""

@@ -39,7 +39,7 @@ def test_check_embedding_service_fails_fast_when_endpoint_is_unreachable(monkeyp
     monkeypatch.setattr(embedding.httpx, "get", fail_request)
 
     with pytest.raises(embedding.EmbeddingServiceUnavailable, match="unavailable"):
-        embedding.check_embedding_service()
+        embedding.check_embedding_service(model="test-embedding")
 
 
 def test_check_embedding_service_rejects_missing_configured_model(monkeypatch):
@@ -60,7 +60,7 @@ def test_check_embedding_service_rejects_missing_configured_model(monkeypatch):
     )
 
     with pytest.raises(embedding.EmbeddingServiceUnavailable, match="not found"):
-        embedding.check_embedding_service()
+        embedding.check_embedding_service(model="test-embedding")
 
 
 def test_ollama_request_error_is_classified_as_runtime_error(monkeypatch):

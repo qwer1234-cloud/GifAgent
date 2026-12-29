@@ -114,12 +114,16 @@ def _tag_prior_score(
         if value is None:
             bare = key[4:] if key.startswith("tag:") else key
             value = tag_weights.get(bare)
-        if value is None:
+        if value is None or isinstance(value, bool):
             continue
         try:
-            matched.append(float(value))
-        except (TypeError, ValueError):
+            weight = float(value)
+        except (TypeError, ValueError, OverflowError):
             continue
+        # Published weights are signed probabilities. A non-finite weight
+        # otherwise turns min(1.0, NaN) into an apparently perfect match.
+        if -1.0 <= weight <= 1.0:
+            matched.append(weight)
     if not matched:
         return None
     return float(sum(matched) / len(matched))
@@ -280,7 +284,7 @@ class PreferenceReranker:
         global_confidence = float(global_row["confidence"] or 0.0)
         try:
             tag_weights = json.loads(global_row["tag_weights_json"] or "{}")
-        except (TypeError, json.JSONDecodeError):
+        except (TypeError, ValueError, RecursionError):
             tag_weights = {}
         if not isinstance(tag_weights, dict):
             tag_weights = {}

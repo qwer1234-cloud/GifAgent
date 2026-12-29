@@ -34,6 +34,7 @@ from hypothesis import assume, given, seed, settings, strategies as st
 
 from app.services.vector_math import (
     blob_to_vector,
+    is_unit_vector,
     l2_normalize,
     max_cosine,
     vector_to_blob,
@@ -126,6 +127,22 @@ def test_zero_vector_is_returned_unchanged_and_roundtrips_to_zero():
 
     restored = blob_to_vector(vector_to_blob(zeros, embedding_dim=4))
     assert np.array_equal(restored, zeros)
+
+
+@pytest.mark.parametrize("magnitude", [np.finfo(np.float32).max, 1e19, 1e-34])
+def test_extreme_finite_vectors_preserve_direction(magnitude):
+    vector = np.full(4, magnitude, dtype=np.float32)
+    packed = np.stack((-vector, vector)).tobytes()
+    with np.errstate(over="raise", invalid="raise", under="raise"):
+        assert not is_unit_vector(vector)
+        assert np.array_equal(l2_normalize(vector), np.full(4, 0.5, dtype=np.float32))
+        assert max_cosine([1, 0, 0, 0], packed) == pytest.approx(0.5)
+
+
+def test_regular_embedding_normalization_keeps_float32_bytes():
+    vector = np.random.default_rng(17).standard_normal(768).astype(np.float32)
+    expected = vector / np.linalg.norm(vector)
+    assert vector_to_blob(vector, embedding_dim=768) == expected.tobytes()
 
 
 def test_nan_entries_propagate_through_normalize_and_blob():

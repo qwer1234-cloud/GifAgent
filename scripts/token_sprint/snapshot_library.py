@@ -17,8 +17,8 @@ contract (lock)" -- order must not change):
    Python table copy (that could silently diverge).
 5. Open the snapshot with WAL + ``busy_timeout=30000`` + ``row_factory=Row``.
 6. Delete ``candidate_search_fts`` **and** ``search_index_state`` first.
-7. Call the existing ``LibrarySearchService.rebuild_index()`` (it resumes
-   incrementally from ``search_index_state``, hence step 6 is mandatory).
+7. Call ``LibrarySearchService.rebuild_index()`` with no inherited index
+   entries or resume cursor.
 8. Acceptance: ``errors == 0`` and ``COUNT(*) FROM candidate_search_fts``
    == ``COUNT(DISTINCT candidate_id)`` == ``COUNT(*) FROM candidate_gifs``.
 9. Print the snapshot SHA-256 and the three counts.
@@ -142,11 +142,11 @@ def vacuum_into(source_conn: sqlite3.Connection, target: Path) -> None:
 def force_rebuild_fts(conn: sqlite3.Connection) -> RebuildReport:
     """Force a full FTS rebuild on *conn* (snapshot contract steps 6-8).
 
-    ``rebuild_index()`` resumes incrementally from
-    ``search_index_state.last_candidate_id``; an "FTS empty but state complete"
-    database would therefore be skipped entirely. Deleting both tables first
-    forces the full reinsert. Raises :class:`RebuildContractError` when the
-    three counts disagree or the report carries errors.
+    An ordinary rebuild repairs an empty index when candidates exist.
+    A partially populated index can still resume at a stale cursor and
+    retain orphan entries. Clear both tables to rebuild every candidate.
+    Raises :class:`RebuildContractError` when the three counts disagree
+    or the report carries errors.
     """
     conn.execute("DELETE FROM candidate_search_fts")
     conn.execute("DELETE FROM search_index_state")

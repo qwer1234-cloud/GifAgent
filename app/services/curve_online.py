@@ -140,7 +140,7 @@ def load_curve_runtime_snapshot(
     ``deployment_unavailable``.
     """
     curve_enabled = bool(config.get("curve_preference_enabled", False))
-    mode = str(config.get("curve_preference_mode", "off") or "off").strip().lower()
+    mode = str(config.get("curve_preference_mode") or "off").strip().lower()
     if not curve_enabled or mode in ("", "disabled"):
         mode = "off"
 

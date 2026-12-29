@@ -16,12 +16,12 @@ import json
 import math
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_SOURCE_SHA256_CACHE: dict[str, tuple[int, int, str]] = {}
 
 CAPTURE_STATUSES = ("CAPTURED", "FAILED", "NEEDS_REPAIR")
 ANALYSIS_EVENT_KINDS = (
@@ -47,6 +47,7 @@ class PersistedCapture:
     record_id: str
     payload_path: str
     payload_sha256: str
+    capture_status: str = "CAPTURED"
 
 
 @dataclass(frozen=True)
@@ -155,24 +156,12 @@ def resolve_anchor_us(clip: dict[str, Any], start_us: int, end_us: int) -> tuple
 
 def compute_source_sha256(video_path: str | Path) -> str:
     """Compute and cache the SHA-256 hash of a source video file."""
+    from app.services.source_identity import source_sha256
+
     path_obj = Path(video_path).resolve()
     if not path_obj.is_file():
         raise FileNotFoundError(f"source video file not found: {path_obj}")
-
-    stat = path_obj.stat()
-    cache_key = str(path_obj)
-    cached = _SOURCE_SHA256_CACHE.get(cache_key)
-    if cached and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
-        return cached[2]
-
-    hasher = hashlib.sha256()
-    with open(path_obj, "rb") as f:
-        while chunk := f.read(1024 * 1024):  # 1MB buffer
-            hasher.update(chunk)
-
-    digest = hasher.hexdigest().lower()
-    _SOURCE_SHA256_CACHE[cache_key] = (stat.st_size, stat.st_mtime_ns, digest)
-    return digest
+    return source_sha256(path_obj)
 
 
 def assign_candidate_capture_identities(
@@ -329,7 +318,7 @@ def canonical_capture_config_hash(cfg: dict[str, Any]) -> str:
 
 def capture_config(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Normalize candidate_capture configuration from snapshot and compute its canonical hash."""
-    raw = snapshot.get("candidate_capture", {}) or {}
+    raw = snapshot.get("candidate_capture") or {}
     normalized = {
         "enabled": bool(raw.get("enabled", False)),
         "failure_policy": str(raw.get("failure_policy", "record_and_retry")),
@@ -383,31 +372,19 @@ def validate_capture(payload: dict[str, Any]) -> list[str]:
     start_us = payload.get("start_us")
     end_us = payload.get("end_us")
     if (
-        start_us is None
-        or end_us is None
-        or isinstance(start_us, bool)
-        or isinstance(end_us, bool)
-        or not isinstance(start_us, int)
-        or not isinstance(end_us, int)
-        or end_us <= start_us
+        isinstance(start_us, int) and not isinstance(start_us, bool)
+        and isinstance(end_us, int) and not isinstance(end_us, bool)
+        and end_us > start_us
     ):
+        window = (start_us, end_us)
+    else:
+        window = None
         reasons.append("window_invalid")
 
     anchor_us = payload.get("anchor_us")
-    if (
-        anchor_us is None
-        or isinstance(anchor_us, bool)
-        or not isinstance(anchor_us, int)
-    ):
+    if not isinstance(anchor_us, int) or isinstance(anchor_us, bool):
         reasons.append("anchor_missing")
-    elif (
-        isinstance(start_us, int)
-        and not isinstance(start_us, bool)
-        and isinstance(end_us, int)
-        and not isinstance(end_us, bool)
-        and end_us > start_us
-        and not (start_us <= anchor_us <= end_us)
-    ):
+    elif window is not None and not window[0] <= anchor_us <= window[1]:
         reasons.append("anchor_out_of_window")
 
     run_id = payload.get("run_id")
@@ -456,14 +433,19 @@ def _contained_evidence_path(evidence_root: Path, *components: str) -> Path:
 def _write_content_addressed_file(target_file: Path, payload_bytes: bytes) -> None:
     """Write payload bytes atomically; reuse an identical existing file."""
     if target_file.is_file():
+        if not _file_sha256_matches(target_file, hashlib.sha256(payload_bytes).hexdigest()):
+            raise CaptureConflict("existing evidence file does not match its content address")
         return
     target_file.parent.mkdir(parents=True, exist_ok=True)
-    temp_file = target_file.parent / f".tmp.{target_file.name}.{os.getpid()}"
-    with open(temp_file, "wb") as handle:
-        handle.write(payload_bytes)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp_file, target_file)
+    fd, temp_file = tempfile.mkstemp(dir=target_file.parent, prefix=".tmp.")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_file, target_file)
+    finally:
+        Path(temp_file).unlink(missing_ok=True)
 
 
 def _file_sha256_matches(path: Path, expected_sha256: str) -> bool:
@@ -527,7 +509,7 @@ def persist_capture(
     try:
         existing = conn.execute(
             """
-            SELECT record_id, payload_path, payload_sha256
+            SELECT record_id, payload_path, payload_sha256, capture_status
             FROM candidate_analysis_records
             WHERE run_id = ? AND preexport_key = ? AND capture_version = ?
             """,
@@ -537,23 +519,25 @@ def persist_capture(
         conn.row_factory = previous_factory
 
     if existing is not None:
-        existing_id, existing_path, existing_sha = existing
+        existing_id, existing_path, existing_sha, existing_status = existing
+        if not _file_sha256_matches(Path(existing_path), existing_sha):
+            existing_status = "NEEDS_REPAIR"
+            conn.execute(
+                "UPDATE candidate_analysis_records SET capture_status = 'NEEDS_REPAIR' "
+                "WHERE record_id = ?",
+                (existing_id,),
+            )
         if existing_sha != payload_sha256:
             raise CaptureConflict(
                 f"capture identity conflict for run={run_id} "
                 f"key={identity_key} version={capture_version}: "
                 f"existing payload {existing_sha} != incoming {payload_sha256}"
             )
-        if not _file_sha256_matches(Path(existing_path), existing_sha):
-            conn.execute(
-                "UPDATE candidate_analysis_records SET capture_status = 'NEEDS_REPAIR' "
-                "WHERE record_id = ?",
-                (existing_id,),
-            )
         return PersistedCapture(
             record_id=existing_id,
             payload_path=existing_path,
             payload_sha256=existing_sha,
+            capture_status=existing_status,
         )
 
     target_file = _contained_evidence_path(
@@ -590,6 +574,7 @@ def persist_capture(
         record_id=record_id,
         payload_path=str(target_file.resolve()),
         payload_sha256=payload_sha256,
+        capture_status=status if status in CAPTURE_STATUSES else "FAILED",
     )
 
 

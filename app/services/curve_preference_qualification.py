@@ -29,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
-from app.services.preference_events import load_latest_scoring_events
+from app.services.scoring_events import load_latest_scoring_events
 from app.services.preference_profile_snapshot import (
     build_source_isolated_profile_snapshot,
 )
@@ -41,7 +41,7 @@ from app.services.export_ranking import (
 )
 
 if TYPE_CHECKING:
-    from app.services.curve_preference import CurvePreferenceModel
+    from app.services.curve_model import CurvePreferenceModel
     from app.services.reranker import PreferenceReranker
 
 FEATURE_VERSION = "curve-v1"
@@ -492,7 +492,7 @@ def run_two_pass_qualification_scores(
     re-scores. No weight, seed, or threshold is selected from holdout results.
     """
 
-    from app.services.curve_preference import curve_probability
+    from app.services.curve_model import curve_probability
     from app.services.reranker import (
         clip_scenario_keys,
         preference_embedding_text,
@@ -1092,7 +1092,7 @@ def verify_model_for_qualification(
 ) -> tuple[Any | None, list[str]]:
     """Load the DRAFT model with full hash validation; return (model, reasons)."""
 
-    from app.services.curve_preference import load_curve_model
+    from app.services.curve_model import load_curve_model
 
     reasons: list[str] = []
     try:

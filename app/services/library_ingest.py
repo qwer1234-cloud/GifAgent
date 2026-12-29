@@ -7,6 +7,7 @@ service is unavailable. Callers never rebuild preference profiles here.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -17,7 +18,9 @@ from app.services.candidates import CandidateService
 
 logger = logging.getLogger(__name__)
 
-_SOURCE_SHA_SENTINELS = frozenset({"not_checked", "unavailable"})
+
+class _PublicationMismatch(ValueError):
+    """The manifest cannot bind this record. Leave the referenced evidence alone."""
 
 
 def library_ingest_enabled(cfg: dict[str, Any] | None = None) -> bool:
@@ -52,7 +55,7 @@ def library_text_from_clip(clip: dict[str, Any]) -> dict[str, Any]:
     tags = clip.get("tags") or frame.get("tags") or []
     if isinstance(tags, str):
         tags = [tags]
-    if not isinstance(tags, list):
+    elif not isinstance(tags, list):
         tags = []
     clean_tags = [str(tag).strip() for tag in tags if str(tag).strip()]
     worthiness = clip.get("gif_worthiness")
@@ -80,11 +83,7 @@ def _source_video_sha256(video_path: str, clips: list[dict[str, Any]]) -> str:
         if not isinstance(parent, dict):
             continue
         sha = parent.get("source_file_sha256")
-        if (
-            isinstance(sha, str)
-            and len(sha) == 64
-            and sha.lower() not in _SOURCE_SHA_SENTINELS
-        ):
+        if isinstance(sha, str) and len(sha) == 64:
             return sha.lower()
     normalized = os.path.normpath(os.path.abspath(video_path)).encode("utf-8")
     return hashlib.sha256(normalized).hexdigest()
@@ -100,7 +99,6 @@ def published_clip_to_run_candidate(
     library = clip.get("library_text")
     if not isinstance(library, dict) or not library.get("vlm_summary"):
         library = library_text_from_clip(clip)
-    vlm_summary = library.get("vlm_summary") or {}
     tags = library.get("tags") or []
     clip_id = str(clip.get("clip_id") or "clip")
     start_sec = float(clip.get("start_ts") or clip.get("start_sec") or 0.0)
@@ -120,7 +118,7 @@ def published_clip_to_run_candidate(
         "end_sec": end_sec,
         "artifact_path": artifact,
         "preview_path": artifact,
-        "vlm_summary": vlm_summary,
+        "vlm_summary": library["vlm_summary"],
         "tags": tags,
         "base_rag_similarity": worthiness,
         "final_score": final_score,
@@ -153,10 +151,7 @@ def ingest_published_clips(
                 video_path=video_path,
                 source_video_sha256=sha,
             )
-            res = service.materialize_run_candidate(run_id, payload)
-            cand_id = getattr(res, "candidate_id", None) or (
-                res.get("candidate_id") if isinstance(res, dict) else None
-            )
+            cand_id = service.materialize_run_candidate(run_id, payload).candidate_id
             record_id = clip.get("analysis_record_id") or clip.get("record_id")
             gif_sha = clip.get("sha256") or clip.get("gif_sha256") or clip.get("artifact_sha256")
             if not gif_sha:
@@ -168,29 +163,22 @@ def ingest_published_clips(
                             hasher.update(chunk)
                     gif_sha = hasher.hexdigest().lower()
             if record_id:
-                if not cand_id or not gif_sha:
-                    _mark_capture_needs_repair(conn, record_id, "missing_candidate_or_gif_hash")
-                    needs_repair += 1
-                else:
-                    try:
-                        # The actual candidate ID, the GIF byte hash, AND the
-                        # curve-source feature ledger entry are bound in one
-                        # explicit transaction: once a GIF is linked, its
-                        # source features are trainable without any manual
-                        # backfill step.
-                        conn.execute("BEGIN IMMEDIATE")
-                        link_publication(conn, record_id, cand_id, gif_sha)
-                        _record_source_features(conn, record_id, cand_id, gif_sha)
-                        conn.commit()
-                    except Exception as link_exc:
-                        conn.rollback()
+                try:
+                    # A materialize retry can reuse an older GIF manifest. Check
+                    # the current record under the same lock as the ledger writes.
+                    conn.execute("BEGIN IMMEDIATE")
+                    capture = _publication_capture(conn, record_id, clip)
+                    if not cand_id or not gif_sha:
+                        raise ValueError("missing_candidate_or_gif_hash")
+                    link_publication(conn, record_id, cand_id, gif_sha)
+                    _record_source_features(conn, record_id, cand_id, gif_sha, capture)
+                    conn.commit()
+                except Exception as link_exc:
+                    conn.rollback()
+                    if not isinstance(link_exc, _PublicationMismatch):
                         _mark_capture_needs_repair(conn, record_id, str(link_exc)[:200])
-                        needs_repair += 1
-                        logger.warning(
-                            "Publication link failed for record %s: %s",
-                            record_id,
-                            link_exc,
-                        )
+                    needs_repair += 1
+                    logger.warning("Publication link failed for record %s: %s", record_id, link_exc)
             ingested += 1
         except Exception as exc:
             skipped += 1
@@ -210,11 +198,14 @@ def _mark_capture_needs_repair(conn: Any, record_id: str, reason: str) -> None:
     """Flag a capture record NEEDS_REPAIR and append a publication_failed
     event; the original evidence is never rewritten."""
     try:
-        conn.execute(
+        changed = conn.execute(
             "UPDATE candidate_analysis_records SET capture_status = 'NEEDS_REPAIR' "
-            "WHERE record_id = ?",
+            "WHERE record_id = ? AND capture_status = 'CAPTURED'",
             (record_id,),
         )
+        if not changed.rowcount:
+            conn.rollback()
+            return
         from app.services.candidate_capture import append_candidate_analysis_event
 
         append_candidate_analysis_event(
@@ -226,6 +217,7 @@ def _mark_capture_needs_repair(conn: Any, record_id: str, reason: str) -> None:
         )
         conn.commit()
     except Exception:
+        conn.rollback()
         logger.warning(
             "Could not mark capture record %s NEEDS_REPAIR", record_id, exc_info=True
         )
@@ -267,41 +259,63 @@ def ingest_succeeded_gifs_into_library(
         print(f"  Library ingest skipped ({exc})")
 
 
+def _publication_capture(conn: Any, record_id: str, clip: dict[str, Any]) -> dict[str, Any]:
+    """Check the record, frozen payload and optional GIF manifest identities."""
+    cursor = conn.execute(
+        "SELECT payload_path, payload_sha256, capture_status, run_id, preexport_key, "
+        "capture_version, source_video_sha256, start_us, end_us, anchor_us "
+        "FROM candidate_analysis_records WHERE record_id = ?",
+        (record_id,),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise _PublicationMismatch("capture record missing")
+    # Library and standalone connections use sqlite3.Row and tuples respectively.
+    record = dict(zip((column[0] for column in cursor.description), row, strict=True))
+    if record.pop("capture_status") != "CAPTURED":
+        raise _PublicationMismatch("capture record is not CAPTURED")
+
+    payload_bytes = Path(record.pop("payload_path")).read_bytes()
+    expected_sha = record.pop("payload_sha256")
+    actual_sha = hashlib.sha256(payload_bytes).hexdigest()
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"capture payload hash mismatch for record {record_id}: "
+            f"expected {expected_sha}, found {actual_sha}"
+        )
+    payload = json.loads(payload_bytes)
+    if not isinstance(payload, dict) or payload.get("capture_status", "CAPTURED") != "CAPTURED":
+        raise ValueError("invalid capture payload status")
+    # validate_capture also accepts legacy source_identity. Those rows have
+    # an empty source_video_sha256 column, with the real hash in the payload.
+    if not payload.get("source_video_sha256") and payload.get("source_identity"):
+        payload["source_video_sha256"] = payload["source_identity"]
+        if not record["source_video_sha256"]:
+            del record["source_video_sha256"]
+    for field, value in record.items():
+        if payload.get(field) != value:
+            raise ValueError(f"capture payload disagrees with record on {field}")
+
+    # Earlier GIF manifests lack the preexport key or source lineage. A
+    # re-centered export can also have different bounds from its capture.
+    for field in ("preexport_key", "clip_id"):
+        if clip.get(field) and payload.get(field) and clip[field] != payload[field]:
+            raise _PublicationMismatch(f"GIF and capture disagree on {field}")
+    parent = clip.get("parent_source")
+    source = parent.get("source_file_sha256") if isinstance(parent, dict) else None
+    if isinstance(source, str) and len(source) == 64 and source.lower() != payload["source_video_sha256"]:
+        raise _PublicationMismatch("GIF and capture disagree on source video")
+    return payload
+
+
 def _record_source_features(
     conn: Any,
     record_id: str,
     candidate_id: str,
     gif_sha256: str,
+    payload: dict[str, Any],
 ) -> None:
-    """Write the capture's AVAILABLE curve-source features into the
-    ``curve_features`` training ledger (same transaction as the publication
-    link). UNAVAILABLE features are never entered as fake rows.
-
-    The evidence hash binds the ledger row to the immutable capture payload:
-    the features written here are exactly the bytes the capture froze.
-    """
-    import json as _json
-    from pathlib import Path as _Path
-
-    row = conn.execute(
-        "SELECT payload_path, payload_sha256, source_video_sha256 "
-        "FROM candidate_analysis_records WHERE record_id = ?",
-        (record_id,),
-    ).fetchone()
-    if row is None:
-        return
-    payload_path, payload_sha256, source_sha = row[0], row[1], row[2]
-    payload_bytes = _Path(payload_path).read_bytes()
-    # The capture evidence is immutable: the bytes on disk must hash to the
-    # value recorded at capture time, otherwise the payload was tampered with
-    # and NOTHING from it may enter the training ledger.
-    actual_sha = hashlib.sha256(payload_bytes).hexdigest()
-    if actual_sha != payload_sha256:
-        raise ValueError(
-            f"capture payload hash mismatch for record {record_id}: "
-            f"expected {payload_sha256}, found {actual_sha}"
-        )
-    payload = _json.loads(payload_bytes.decode("utf-8"))
+    """Write AVAILABLE features from the verified payload in the publication transaction."""
     feature = payload.get("source_feature") or {}
     if feature.get("status") != "AVAILABLE":
         return
@@ -389,11 +403,11 @@ def _record_source_features(
         (
             candidate_id,
             str(feature.get("feature_version") or "curve-source-v1"),
-            _json.dumps(features, sort_keys=True),
+            json.dumps(features, sort_keys=True),
             str(feature["extractor_sha256"]),
             str(gif_sha256),
             float(feature.get("wall_clock_ms") or 0.0),
-            str(source_sha or ""),
+            payload["source_video_sha256"],
             len(timestamps),
         ),
     )

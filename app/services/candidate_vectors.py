@@ -13,12 +13,12 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 from app.services.embedding import EmbeddingServiceUnavailable
-from app.services.preference_events import load_latest_scoring_events
-from app.services.preference_memory import (
+from app.services.preference_types import (
     REQUIRED_EMBEDDING_DIM,
     REQUIRED_EMBEDDING_MODEL,
 )
 from app.services.ollama_runtime import EmbeddingRuntimeError
+from app.services.scoring_events import load_latest_scoring_events
 from app.services.vector_math import blob_to_vector, is_unit_vector, vector_to_blob
 
 EmbeddingFn = Callable[[str], list[float]]
@@ -87,7 +87,7 @@ def semantic_embedding_text(row: Any) -> str:
     if isinstance(scenario_keys, list):
         parts.extend(str(key) for key in scenario_keys if key)
 
-    return " ".join(part.strip() for part in parts if str(part).strip())
+    return " ".join(filter(None, map(str.strip, parts)))
 
 
 def build_candidate_embedding_text(row: sqlite3.Row) -> str:
@@ -192,12 +192,6 @@ def _error_class(exc: BaseException) -> str:
     if isinstance(exc, ValueError):
         return "validation"
     return "unknown"
-
-
-def _is_transient(exc: BaseException) -> bool:
-    if isinstance(exc, EmbeddingServiceUnavailable):
-        return True
-    return isinstance(exc, EmbeddingRuntimeError) and bool(exc.retryable)
 
 
 def _upsert_vector(
@@ -307,16 +301,10 @@ def upsert_candidate_vector(
     ).fetchone()
 
     if current is not None:
-        c_ver = (
-            current["text_schema_version"]
-            if (isinstance(current, dict) or hasattr(current, "keys"))
-            else current[2]
-        )
-        c_hash = (
-            current["source_text_hash"]
-            if (isinstance(current, dict) or hasattr(current, "keys"))
-            else current[1]
-        )
+        if isinstance(current, dict) or hasattr(current, "keys"):
+            c_ver, c_hash = current["text_schema_version"], current["source_text_hash"]
+        else:
+            c_ver, c_hash = current[2], current[1]
         if c_ver == EMBEDDING_TEXT_SCHEMA_VERSION and c_hash == text_hash:
             return True
 
@@ -552,15 +540,14 @@ def _backfill_serial(
         except EmbeddingServiceUnavailable:
             raise
         except Exception as exc:
-            if _is_transient(exc):
+            if isinstance(exc, EmbeddingRuntimeError) and exc.retryable:
                 conn.rollback()
                 result["aborted"] = True
                 result["error"] = str(exc)
                 result["retryable"] = True
-                if isinstance(exc, EmbeddingRuntimeError):
-                    result["phase"] = exc.phase
-                    result["attempts"] = exc.attempts
-                    result["base_url"] = exc.base_url
+                result["phase"] = exc.phase
+                result["attempts"] = exc.attempts
+                result["base_url"] = exc.base_url
                 result["errors"].append(
                     {"candidate_id": candidate_id, "error": str(exc)}
                 )
@@ -632,7 +619,7 @@ def _backfill_batch(
             raise
         except Exception as exc:
             conn.rollback()
-            if _is_transient(exc):
+            if isinstance(exc, EmbeddingRuntimeError) and exc.retryable:
                 _record_batch_abort(result, chunk, exc)
                 result["remaining"] = result["missing"] - result["inserted"]
                 return result
@@ -662,30 +649,22 @@ def _backfill_batch(
 def _record_batch_abort(
     result: dict[str, Any],
     chunk: list[tuple[sqlite3.Row, str, str]],
-    exc: BaseException,
+    exc: EmbeddingRuntimeError,
 ) -> None:
-    result["aborted"] = True
-    result["error"] = str(exc)
-    first_candidate_id = chunk[0][0]["candidate_id"] if chunk else None
-    error_entry: dict[str, Any] = {
+    first_candidate_id = chunk[0][0]["candidate_id"]
+    details = {
+        "error": str(exc),
+        "phase": exc.phase,
+        "attempts": exc.attempts,
+        "base_url": exc.base_url,
+        "retryable": exc.retryable,
+    }
+    result.update(aborted=True, **details)
+    result["errors"].append({
         "candidate_id": first_candidate_id,
         "first_candidate_id": first_candidate_id,
-        "error": str(exc),
-    }
-    if isinstance(exc, EmbeddingRuntimeError):
-        result["phase"] = exc.phase
-        result["attempts"] = exc.attempts
-        result["base_url"] = exc.base_url
-        result["retryable"] = exc.retryable
-        error_entry.update(
-            phase=exc.phase,
-            attempts=exc.attempts,
-            base_url=exc.base_url,
-            retryable=exc.retryable,
-        )
-    else:
-        result["retryable"] = False
-    result["errors"].append(error_entry)
+        **details,
+    })
 
 
 def _embed_one(
@@ -740,7 +719,7 @@ def _isolate_poison_chunk(
             conn.rollback()
             raise
         except Exception as exc:
-            if _is_transient(exc):
+            if isinstance(exc, EmbeddingRuntimeError) and exc.retryable:
                 conn.rollback()
                 _record_batch_abort(result, chunk, exc)
                 return "abort"

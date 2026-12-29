@@ -9,19 +9,23 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 
-from app.services.preference_events import load_latest_scoring_events
 from app.services.preference_types import (
+    REQUIRED_EMBEDDING_DIM as REQUIRED_EMBEDDING_DIM,
+    REQUIRED_EMBEDDING_MODEL as REQUIRED_EMBEDDING_MODEL,
     ProfileBuildConfig,
     ProfileBuildResult,
     ProfilePreview,
     RerankerScoreBreakdown,
 )
+from app.services.scoring_events import load_latest_scoring_events as load_latest_scoring_events
 from app.services.vector_math import blob_to_vector, l2_normalize, vector_to_blob, weighted_kmeans
 
 
@@ -35,9 +39,6 @@ MIN_DISLIKE_COUNT = 10
 MIN_SOURCE_VIDEOS = 3
 MAX_SINGLE_VIDEO_SHARE = 0.40
 
-REQUIRED_EMBEDDING_MODEL = "nomic-embed-text:latest"
-REQUIRED_EMBEDDING_DIM = 768
-
 MIN_SCENARIO_EVENTS = 5
 MIN_SCENARIO_CONFIDENCE = 0.25
 
@@ -48,6 +49,40 @@ MIN_SCENARIO_CONFIDENCE = 0.25
 
 def _json_dumps(obj: object) -> str:
     return json.dumps(obj, ensure_ascii=False, sort_keys=True)
+
+
+class _ProfileRow(NamedTuple):
+    """All scoring fields, independent of row identity and creation time."""
+    scope: Literal["global", "scenario"]
+    scenario_key: str | None
+    like_count: int
+    dislike_count: int
+    neutral_count: int
+    confidence: float
+    liked_centroid_blob: bytes | None
+    disliked_centroid_blob: bytes | None
+    tag_weights_json: str
+
+
+@contextmanager
+def _build_transaction(conn: sqlite3.Connection, *, dry_run: bool) -> Iterator[None]:
+    """Read one snapshot and commit all scopes together. Preserve an outer transaction."""
+    nested = conn.in_transaction
+    if nested:
+        conn.execute("SAVEPOINT build_profile")
+    else:
+        conn.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("RELEASE build_profile" if nested else "COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            if nested:
+                conn.execute("ROLLBACK TO build_profile")
+                conn.execute("RELEASE build_profile")
+            else:
+                conn.execute("ROLLBACK")
+        raise
 
 
 @dataclass
@@ -110,23 +145,26 @@ def evaluate_profile_gates(
         (embedding_model, embedding_dim),
     ).fetchone()[0]
     any_count = conn.execute("SELECT COUNT(*) FROM candidate_vectors").fetchone()[0]
-    vectors_exist = required_count > 0
-    model_ok = vectors_exist
-    dim_ok = vectors_exist
 
     effective_target_ids = sorted(set(str(event["target_id"]) for event in effective_list))
     candidate_vector_count = 0
-    if effective_target_ids and model_ok and dim_ok:
-        placeholders = ",".join(["?"] * len(effective_target_ids))
-        candidate_vector_count = conn.execute(
-            f"""SELECT COUNT(DISTINCT candidate_id)
+    if effective_target_ids and required_count > 0:
+        # The primary key gives at most one clip for each candidate/model.
+        # A single JSON parameter also works with long feedback histories.
+        clips = conn.execute(
+            """SELECT vector_blob
                 FROM candidate_vectors
-                WHERE candidate_id IN ({placeholders})
+                WHERE candidate_id IN (SELECT value FROM json_each(?))
                   AND vector_type='clip'
+                  AND typeof(vector_blob)='blob' AND length(vector_blob)=4*embedding_dim
                   AND embedding_model=?
                   AND embedding_dim=?""",
-            (*effective_target_ids, embedding_model, embedding_dim),
-        ).fetchone()[0]
+            (_json_dumps(effective_target_ids), embedding_model, embedding_dim),
+        )
+        for (blob,) in clips:
+            vector = np.frombuffer(blob, dtype=np.float32)
+            if np.isfinite(vector).all() and np.any(vector):
+                candidate_vector_count += 1
 
     gate_reasons: list[str] = []
     if effective_count < MIN_EFFECTIVE_FEEDBACK:
@@ -249,10 +287,22 @@ def preview_profile(
         "max_single_video_share": snapshot.max_single_video_share,
         "candidate_vector_count": float(snapshot.candidate_vector_count),
     }
+    reasons = tuple(snapshot.gate_reasons)
+    if conn.execute(
+        """SELECT 1 FROM preference_profile_builds WHERE profile_version=? AND status='completed'
+           UNION ALL SELECT 1 FROM preference_profiles WHERE profile_version=? LIMIT 1""",
+        (profile_version, profile_version),
+    ).fetchone():
+        # Historical version IDs do not encode vector or tag contents. Verify
+        # existing scoring rows before promising that the version is reusable.
+        checked = PreferenceMemoryService(conn)._build_from_snapshot(
+            snapshot, config, embedding_model, embedding_dim, exclude_list, dry_run=True,
+        )
+        reasons = tuple(checked["gate_reasons"])
     return ProfilePreview(
         profile_version=profile_version,
-        status="blocked" if snapshot.gate_reasons else "ready",
-        gate_reasons=tuple(snapshot.gate_reasons),
+        status="blocked" if reasons else "ready",
+        gate_reasons=reasons,
         metrics=metrics,
     )
 
@@ -403,15 +453,24 @@ class PreferenceMemoryService:
         or ``"blocked"``.  When ``dry_run`` is ``True`` nothing is written to
         the database.
         """
-        config = config or ProfileBuildConfig()
-        centroid_k = max(1, min(3, int(config.multi_centroid_k)))
+        with _build_transaction(self.conn, dry_run=dry_run):
+            snapshot = evaluate_profile_gates(
+                self.conn,
+                embedding_model=embedding_model,
+                embedding_dim=embedding_dim,
+                exclude_source_videos=exclude_source_videos,
+            )
+            return self._build_from_snapshot(
+                snapshot, config or ProfileBuildConfig(), embedding_model, embedding_dim,
+                sorted(set(exclude_source_videos)) if exclude_source_videos else None,
+                dry_run=dry_run,
+            )
 
-        snapshot = evaluate_profile_gates(
-            self.conn,
-            embedding_model=embedding_model,
-            embedding_dim=embedding_dim,
-            exclude_source_videos=exclude_source_videos,
-        )
+    def _build_from_snapshot(
+        self, snapshot: ProfileGateSnapshot, config: ProfileBuildConfig, embedding_model: str,
+        embedding_dim: int, exclude_list: list[str] | None, *, dry_run: bool,
+    ) -> ProfileBuildResult:
+        centroid_k = max(1, min(3, int(config.multi_centroid_k)))
         effective = snapshot.effective
         like_events = snapshot.like_events
         dislike_events = snapshot.dislike_events
@@ -423,7 +482,6 @@ class PreferenceMemoryService:
         event_watermark = snapshot.event_watermark
         effective_target_ids = snapshot.effective_target_ids
 
-        exclude_list = sorted(list(set(exclude_source_videos))) if exclude_source_videos else None
         config_obj = _config_to_dict(
             config, embedding_model, embedding_dim, exclude_source_videos=exclude_list
         )
@@ -437,16 +495,29 @@ class PreferenceMemoryService:
             config_json=config_json,
         )
 
-        # ---- Blocked path
-        if gate_reasons:
-            result: ProfileBuildResult = {
+        completed = self.conn.execute(
+            """SELECT event_watermark, embedding_model, embedding_dim, effective_feedback_count,
+                      source_video_count, config_json
+               FROM preference_profile_builds WHERE profile_version=? AND status='completed'""",
+            (profile_version,),
+        ).fetchone()
+        # A legacy failed retry could leave old scopes behind, even on a
+        # published version. Do not promote or overwrite these partial rows.
+        incomplete = completed is None and self.conn.execute(
+            "SELECT 1 FROM preference_profiles WHERE profile_version=? LIMIT 1", (profile_version,),
+        ).fetchone() is not None
+        if incomplete:
+            gate_reasons.append("profile_version_conflict: existing scopes without a completed build")
+
+        def blocked_build() -> ProfileBuildResult:
+            blocked: ProfileBuildResult = {
                 "profile_version": profile_version,
                 "event_watermark": event_watermark,
                 "effective_feedback_count": effective_count,
                 "status": "blocked",
                 "gate_reasons": gate_reasons,
             }
-            if not dry_run:
+            if not dry_run and completed is None and not incomplete:
                 self._insert_build_row(
                     profile_version=profile_version,
                     event_watermark=event_watermark,
@@ -458,7 +529,10 @@ class PreferenceMemoryService:
                     status="blocked",
                     gate_reasons_json=_json_dumps(gate_reasons),
                 )
-            return result
+            return blocked
+
+        if gate_reasons:
+            return blocked_build()
 
         # ---- Building path: compute weighted centroids
         liked_target_ids = [e["target_id"] for e in like_events]
@@ -516,32 +590,12 @@ class PreferenceMemoryService:
             if disliked_centroid_blob is None and disliked_target_ids:
                 missing_info.append("no disliked vectors")
             gate_reasons.append(f"insufficient_vectors: {'; '.join(missing_info)}")
-
-            result = {
-                "profile_version": profile_version,
-                "event_watermark": event_watermark,
-                "effective_feedback_count": effective_count,
-                "status": "blocked",
-                "gate_reasons": gate_reasons,
-            }
-            if not dry_run:
-                self._insert_build_row(
-                    profile_version=profile_version,
-                    event_watermark=event_watermark,
-                    embedding_model=embedding_model,
-                    embedding_dim=embedding_dim,
-                    effective_feedback_count=effective_count,
-                    source_video_count=source_video_count,
-                    config_json=config_json,
-                    status="blocked",
-                    gate_reasons_json=_json_dumps(gate_reasons),
-                )
-            return result
+            return blocked_build()
 
         tag_weights = self._compute_tag_weights(like_events, dislike_events)
         global_confidence = min(1.0, effective_count / 100.0)
 
-        result = {
+        result: ProfileBuildResult = {
             "profile_version": profile_version,
             "event_watermark": event_watermark,
             "effective_feedback_count": effective_count,
@@ -549,7 +603,35 @@ class PreferenceMemoryService:
             "gate_reasons": [],
         }
 
-        if not dry_run:
+        if dry_run and completed is None:
+            return result
+
+        profiles = [_ProfileRow(
+            scope="global", scenario_key=None, like_count=like_count,
+            dislike_count=dislike_count, neutral_count=0, confidence=global_confidence,
+            liked_centroid_blob=liked_centroid_blob, disliked_centroid_blob=disliked_centroid_blob,
+            tag_weights_json=_json_dumps(tag_weights),
+        )]
+        profiles.extend(self._scenario_profiles(
+            effective=effective, embedding_model=embedding_model, embedding_dim=embedding_dim,
+            min_events=config.scenario_min_feedback, positive_weights=positive_weights,
+            negative_weights=negative_weights, k=centroid_k,
+        ))
+        if completed is not None:
+            metadata = (event_watermark, embedding_model, embedding_dim, effective_count,
+                        source_video_count, config_json)
+            # Old SQLite builds could duplicate an identical global row
+            # because NULL scenario keys are not constrained to be unique.
+            stored = {tuple(row) for row in self.conn.execute(
+                """SELECT scope, scenario_key, like_count, dislike_count, neutral_count, confidence,
+                          liked_centroid_blob, disliked_centroid_blob, tag_weights_json
+                   FROM preference_profiles WHERE profile_version=?""",
+                (profile_version,),
+            )}
+            if tuple(completed) != metadata or stored != set(profiles):
+                gate_reasons.append("profile_version_conflict: different content for completed profile")
+                return blocked_build()
+        else:
             self._insert_build_row(
                 profile_version=profile_version,
                 event_watermark=event_watermark,
@@ -562,31 +644,8 @@ class PreferenceMemoryService:
                 gate_reasons_json="[]",
             )
 
-            self._insert_profile(
-                profile_version=profile_version,
-                scope="global",
-                scenario_key=None,
-                like_count=like_count,
-                dislike_count=dislike_count,
-                neutral_count=0,
-                confidence=global_confidence,
-                liked_centroid_blob=liked_centroid_blob,
-                disliked_centroid_blob=disliked_centroid_blob,
-                tag_weights_json=_json_dumps(tag_weights),
-            )
-
-            self._build_scenario_profiles(
-                effective=effective,
-                embedding_model=embedding_model,
-                embedding_dim=embedding_dim,
-                profile_version=profile_version,
-                min_events=config.scenario_min_feedback,
-                positive_weights=positive_weights,
-                negative_weights=negative_weights,
-                k=centroid_k,
-            )
-
-            self.conn.commit()
+            for profile in profiles:
+                self._insert_profile(profile_version, profile)
 
         return result
 
@@ -705,15 +764,15 @@ class PreferenceMemoryService:
         if not candidate_ids:
             return None
 
-        placeholders = ",".join(["?"] * len(candidate_ids))
         rows = self.conn.execute(
-            f"""SELECT cv.candidate_id, cv.vector_blob
+            """SELECT cv.candidate_id, cv.vector_blob
                  FROM candidate_vectors cv
-                 WHERE cv.candidate_id IN ({placeholders})
+                 WHERE cv.candidate_id IN (SELECT value FROM json_each(?))
                    AND cv.vector_type = 'clip'
                    AND cv.embedding_model = ?
-                   AND cv.embedding_dim = ?""",
-            (*candidate_ids, embedding_model, embedding_dim),
+                   AND cv.embedding_dim = ?
+                 ORDER BY cv.candidate_id""",
+            (_json_dumps(candidate_ids), embedding_model, embedding_dim),
         ).fetchall()
 
         if not rows:
@@ -763,16 +822,15 @@ class PreferenceMemoryService:
             if not events:
                 return {}
             target_ids = [e["target_id"] for e in events]
-            placeholders = ",".join(["?"] * len(target_ids))
             rows = self.conn.execute(
-                f"SELECT tags_json FROM candidate_gifs WHERE candidate_id IN ({placeholders})",
-                target_ids,
+                "SELECT tags_json FROM candidate_gifs WHERE candidate_id IN (SELECT value FROM json_each(?))",
+                (_json_dumps(target_ids),),
             ).fetchall()
             counts: dict[str, int] = {}
             for (tags_json,) in rows:
                 try:
                     tags = json.loads(tags_json)
-                except (json.JSONDecodeError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     continue
                 if not isinstance(tags, list):
                     continue
@@ -784,36 +842,33 @@ class PreferenceMemoryService:
         like_counts = _counts(like_events)
         dislike_counts = _counts(dislike_events)
         all_tags = set(like_counts) | set(dislike_counts)
-        if not all_tags:
-            return {}
-
         alpha = 0.5
         n_like = max(1, len(like_events))
         n_dislike = max(1, len(dislike_events))
         weights: dict[str, float] = {}
-        for tag in all_tags:
+        for tag in sorted(all_tags):
             p_like = (like_counts.get(tag, 0) + alpha) / (n_like + 2 * alpha)
             p_dislike = (dislike_counts.get(tag, 0) + alpha) / (n_dislike + 2 * alpha)
-            denom = p_like + p_dislike
-            signed = (p_like - p_dislike) / denom if denom else 0.0
+            signed = (p_like - p_dislike) / (p_like + p_dislike)
             weights[tag] = float(signed)
-            tagged = tag if tag.startswith("tag:") else f"tag:{tag}"
-            weights[tagged] = float(signed)
+            # An explicit key always wins over a generated alias, even when
+            # the two raw forms occur with opposite ratings.
+            if not tag.startswith("tag:"):
+                weights.setdefault(f"tag:{tag}", float(signed))
         return weights
 
-    def _build_scenario_profiles(
+    def _scenario_profiles(
         self,
         *,
         effective: dict[str, dict[str, Any]],
         embedding_model: str,
         embedding_dim: int,
-        profile_version: str,
         min_events: int = MIN_SCENARIO_EVENTS,
         positive_weights: dict[str, float] | None = None,
         negative_weights: dict[str, float] | None = None,
         k: int = 1,
-    ) -> None:
-        """Compute and insert scenario-level profiles for keys meeting thresholds."""
+    ) -> Iterator[_ProfileRow]:
+        """Compute scenario-level profiles for keys meeting thresholds."""
         from collections import defaultdict
 
         scenario_likes: dict[str, set[str]] = defaultdict(set)
@@ -824,11 +879,15 @@ class PreferenceMemoryService:
         for evt in effective.values():
             try:
                 scenario_keys = json.loads(evt.get("scenario_keys_json") or "[]")
-            except (TypeError, json.JSONDecodeError):
+            except (TypeError, ValueError, RecursionError):
                 scenario_keys = []
+            if not isinstance(scenario_keys, list):
+                continue
             rating = evt["rating"]
             tid = evt["target_id"]
             for key in scenario_keys:
+                if not isinstance(key, str):
+                    continue
                 if rating in ("like", "favorite"):
                     scenario_likes[key].add(tid)
                     scenario_like_events[key].append(evt)
@@ -870,8 +929,7 @@ class PreferenceMemoryService:
                 scenario_dislike_events.get(key, []),
             )
 
-            self._insert_profile(
-                profile_version=profile_version,
+            yield _ProfileRow(
                 scope="scenario",
                 scenario_key=key,
                 like_count=len(like_ids),
@@ -899,12 +957,21 @@ class PreferenceMemoryService:
         now = datetime.now(timezone.utc).isoformat()
         completed_at = now if status in ("completed", "blocked", "failed") else None
 
-        self.conn.execute(
-            """INSERT OR REPLACE INTO preference_profile_builds
+        # A retry can lose access to vectors without changing the event
+        # watermark or version. Never demote a completed build on that retry.
+        cursor = self.conn.execute(
+            """INSERT INTO preference_profile_builds
                (profile_version, event_watermark, embedding_model, embedding_dim,
                 effective_feedback_count, source_video_count, config_json,
                 status, gate_reasons_json, created_at, completed_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(profile_version) DO UPDATE SET
+                   event_watermark=excluded.event_watermark, embedding_model=excluded.embedding_model,
+                   embedding_dim=excluded.embedding_dim, effective_feedback_count=excluded.effective_feedback_count,
+                   source_video_count=excluded.source_video_count, config_json=excluded.config_json,
+                   status=excluded.status, gate_reasons_json=excluded.gate_reasons_json,
+                   created_at=excluded.created_at, completed_at=excluded.completed_at
+               WHERE preference_profile_builds.status != 'completed'""",
             (
                 profile_version,
                 event_watermark,
@@ -920,44 +987,23 @@ class PreferenceMemoryService:
             ),
         )
 
-    def _insert_profile(
-        self,
-        *,
-        profile_version: str,
-        scope: Literal["global", "scenario"],
-        scenario_key: str | None,
-        like_count: int,
-        dislike_count: int,
-        neutral_count: int,
-        confidence: float,
-        liked_centroid_blob: bytes | None,
-        disliked_centroid_blob: bytes | None,
-        tag_weights_json: str,
-    ) -> None:
+        if cursor.rowcount != 1:
+            raise sqlite3.IntegrityError("Profile build was not saved")
+
+    def _insert_profile(self, profile_version: str, profile: _ProfileRow) -> None:
         import uuid
 
         profile_id = f"prof_{uuid.uuid4().hex[:16]}"
         now = datetime.now(timezone.utc).isoformat()
 
-        self.conn.execute(
-            """INSERT OR REPLACE INTO preference_profiles
+        cursor = self.conn.execute(
+            """INSERT INTO preference_profiles
                (profile_id, profile_version, scope, scenario_key,
                 like_count, dislike_count, neutral_count, confidence,
                 liked_centroid_blob, disliked_centroid_blob,
                 tag_weights_json, created_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                profile_id,
-                profile_version,
-                scope,
-                scenario_key,
-                like_count,
-                dislike_count,
-                neutral_count,
-                confidence,
-                liked_centroid_blob,
-                disliked_centroid_blob,
-                tag_weights_json,
-                now,
-            ),
+            (profile_id, profile_version, *profile, now),
         )
+        if cursor.rowcount != 1:
+            raise sqlite3.IntegrityError("Profile scope was not saved")
