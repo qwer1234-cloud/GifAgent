@@ -124,3 +124,53 @@ def test_search_hit_opens_exact_source_in_editor(tmp_path):
     assert _run_page(tmp_path / "edit", editor, query) == {
         "path": "/api/clip-edits/open", "body": {"video_path": "my film & 1.mp4", "video_sha256": "a" * 64},
     }
+
+
+def test_save_resume_and_reject_stale_selection_in_browser(tmp_path):
+    checks = r"""
+<pre id="checks"></pre><script>
+(async()=>{
+  const check = (ok,why) => {if(!ok) throw Error(why)};
+  const params = () => new URLSearchParams(location.search);
+  const bounds = () => [field('start'),field('end')].join(',');
+  const src={source_id:'source',online:true,duration_sec:20,video_path:'a.mp4'};
+  const c1={candidate_id:'c1',start_sec:4,end_sec:6};
+  const c2={...c1,candidate_id:'c2',start_sec:8,end_sec:10};
+  const saved={...c1,source_id:'source',edit_id:'a'.repeat(32),revision:1,label:'cut'};
+  const other={...saved,...c2,edit_id:'b'.repeat(32)};
+  const snap={source:src,candidate:c1,segments:[saved,other]};
+  display(snap,{edit_id:saved.edit_id});
+  check(bounds()==='4,6' && byId('list').querySelectorAll('.active').length===1,'candidate');
+  for(const id of [other.edit_id,'not-found','']){
+    let error;
+    try {display(snap,{edit_id:id})} catch(e) {error=e}
+    check(error && error.message.includes('已保存区间'),'reject wrong candidate or missing record');
+  }
+  document.querySelectorAll('#list button')[1].click();
+  check(params().get('candidate_id')==='c2' && params().get('edit_id')===other.edit_id,'history owner');
+  byId('newCut').click();
+  byId('start').value=5;byId('end').value=7;boundsChanged();
+  const clientID=draft.edit_id,oldQuery=location.search;
+  const writes=[];
+  window.fetch=async (path,opts)=>{
+    if(!opts?.body) throw Error('history refresh offline');
+    const request=JSON.parse(opts.body);
+    writes.push(request);
+    const data={...request,source_id:src.source_id,revision:1};
+    return {ok:writes.length>1,json:async()=>writes.length===1 ? {detail:'save failed'} : data};
+  };
+  await byId('save').onclick();
+  check(location.search===oldQuery && bounds()==='5,7' && draft.edit_id===clientID,'retry keeps form and URL');
+  await byId('save').onclick();
+  check(writes.length===2 && writes.every(x=>x.edit_id===clientID && !x.candidate_id),'retry identity');
+  check(!params().has('candidate_id') && params().get('source_id')==='source' &&
+        params().get('edit_id')===clientID,'manual cut replaces candidate link');
+  check(draft.revision===1 && byId('notice').textContent.includes('已保存'),'POST worked despite failed GET');
+  display({source:src,segments},{edit_id:params().get('edit_id')});
+  check(bounds()==='5,7' && previewRange.start_sec===2 && previewRange.end_sec===10,'resume manual');
+  await byId('save').onclick();
+  check(writes[2].revision===1 && writes[2].edit_id===clientID && segments.length===3,'retry saved revision');
+  byId('checks').textContent=JSON.stringify({passed:true});
+})().catch(e=>byId('checks').textContent=JSON.stringify({error:e.message}));
+</script>"""
+    assert _run_page(tmp_path, PAGE.replace("</body>", checks + "</body>")) == {"passed": True}

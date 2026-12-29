@@ -32,7 +32,7 @@ def with_gallery_stamp(callback: Callable[..., tuple[Any, ...]]) -> Callable[...
     @wraps(callback)
     def load(*args: Any) -> tuple[Any, ...]:
         result = callback(*args)
-        return (*result, _gallery_stamp(result[3]))
+        return (*result, _gallery_stamp(result[3]) if isinstance(result[3], list) else gr.skip())
 
     return load
 
@@ -40,23 +40,25 @@ def with_gallery_stamp(callback: Callable[..., tuple[Any, ...]]) -> Callable[...
 def bind_folder_loader(
     button: gr.Button, load_choices: Callable[..., tuple[Any, ...]],
     load_page: Callable[..., tuple[Any, ...]], inputs: list[Any],
-    folder_outputs: list[Any], page_outputs: list[Any],
+    folder_outputs: list[Any], page_outputs: list[Any], *, page_inputs: tuple[Any, ...] = (),
 ) -> None:
     """Publish choices and the selected page together, including auto-selection."""
     def load(root: str, status: str, *previous: Any) -> tuple[Any, ...]:
-        dropdown, message, folders, *count = load_choices(root, *previous)
+        split = len(previous) - len(page_inputs)
+        dropdown, message, folders, *count = load_choices(root, *previous[:split])
         if message.startswith("Folder error:"):
             # Keep the previous selection and queue intact on a failed rescan.
             page = [gr.skip() for _ in page_outputs]
             page[1] = message
             return (*(gr.skip() for _ in folder_outputs), *page)
         chosen = dropdown.get("value")
-        page = list(with_gallery_stamp(load_page)(chosen, status))
+        page = list(with_gallery_stamp(load_page)(chosen, status, *previous[split:]))
         if not chosen:
             page[1] = message
         return dropdown, folders, *count, *page
 
-    button.click(fn=load, inputs=inputs, outputs=[*folder_outputs, *page_outputs])
+    button.click(fn=load, inputs=[*inputs, *page_inputs], outputs=[*folder_outputs, *page_outputs],
+                 concurrency_id="candidate-rating" if page_inputs else None, concurrency_limit=1)
 
 
 def retain_previous_folder(choices: list[tuple[str, str]], folder: str | None) -> list[tuple[str, str]]:
@@ -99,9 +101,16 @@ def refresh_after_undo(
     return result, gallery, info, slider, items, *select_first(items), *folder_updates
 
 
+def visible_rows(queue: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rows without a media path consume no gallery tile."""
+    return [item for item in queue if (
+        item.get("artifact_path") or item.get("display_path") or item.get("preview_path")
+    )]
+
+
 def bind_gallery_selection(
     gallery: gr.Gallery, callback: Callable[..., tuple[Any, ...]],
-    items: gr.State, stamp: gr.Textbox, outputs: list[Any],
+    items: gr.State, stamp: gr.Textbox, outputs: list[Any], *, concurrency_id: str | None = None,
 ) -> None:
     def select(event: gr.SelectData, queue: list[dict[str, Any]], displayed: str) -> tuple[Any, ...]:
         if displayed != _gallery_stamp(queue):
@@ -110,12 +119,10 @@ def bind_gallery_selection(
             return (*empty, *([None] * (len(outputs) - len(empty))))
         # A legacy row can have no displayable path. Both galleries omit its
         # tile, while the server still needs the row for counts and paging.
-        visible = [item for item in queue if (
-            item.get("artifact_path") or item.get("display_path") or item.get("preview_path")
-        )]
-        return callback(event, visible)
+        return callback(event, visible_rows(queue))
 
-    gallery.select(fn=select, inputs=[items, stamp], outputs=outputs)
+    gallery.select(fn=select, inputs=[items, stamp], outputs=outputs,
+                   concurrency_id=concurrency_id, concurrency_limit=1)
 
 
 def post_review(
@@ -142,6 +149,51 @@ def post_review(
         return f"Error: {exc}"
 
 
+# Drafts live only in this browser tab. A separate file under a reused candidate ID
+# must never inherit its predecessor's note. Only actual typing changes the map.
+_DRAFTS_JS = """
+    const state = globalThis.__gifAgentReviewDrafts ??= {notes: new Map()};
+    const key = JSON.stringify([(candidate || '').trim(), path || '']);
+"""
+_EDIT_NOTE_JS = "(candidate, path, text) => {" + _DRAFTS_JS + """
+    if (text === state.notes.get(key)?.text) return;  // Rendering an existing draft.
+    if (text) state.notes.set(key, {text});
+    else state.notes.delete(key);
+}"""
+_SHOW_NOTE_JS = "(candidate, path, saved) => {" + _DRAFTS_JS + """
+    if (saved) {
+        const [receipt, id, file, text] = JSON.parse(saved);
+        if (state.receipt !== receipt) {
+            state.receipt = receipt;
+            const submitted = JSON.stringify([id, file]);
+            const draft = state.notes.get(submitted);
+            if (draft?.pending && draft.text === text) state.notes.delete(submitted);
+        }
+    }
+    return [state.notes.get(key)?.text || ''];
+}"""
+_SUBMIT_NOTE_JS = "(candidate, text, path, ...rest) => {" + _DRAFTS_JS + """
+    // A click may precede the textbox repaint. Read only this selection's draft.
+    const draft = state.notes.get(key);
+    if (draft) draft.pending = true;
+    return [candidate, draft?.text || '', path, ...rest];
+}"""
+
+
+def bind_note_drafts(candidate: gr.Textbox, note: gr.Textbox, path: gr.Textbox) -> gr.Textbox:
+    """Observe every selection source without adding inputs to page/undo callbacks."""
+    saved = gr.Textbox(value="", visible=False, interactive=False)
+    # Textbox.input misses paste and IME in the bundled frontend.
+    note.change(fn=None, inputs=[candidate, path, note], js=_EDIT_NOTE_JS,
+                queue=False, show_progress="hidden")
+    gr.on(
+        triggers=[candidate.change, path.change, saved.change], fn=None,
+        inputs=[candidate, path, saved], outputs=note, js=_SHOW_NOTE_JS,
+        queue=False, show_progress="hidden",
+    )
+    return saved
+
+
 def bind_review_action(
     button: gr.Button,
     action: str,
@@ -152,6 +204,7 @@ def bind_review_action(
     outputs: list[Any],
     *,
     queue_receipt: gr.State | None = None,
+    saved_note: gr.Textbox | None = None,
 ) -> None:
     """Rotate a client-held receipt only when the browser receives a success.
 
@@ -163,6 +216,8 @@ def bind_review_action(
     the last acknowledged action. The legacy view always reads the API.
     """
     state = [queue_receipt] if queue_receipt is not None else []
+    # Favorite stores a fixed marker. It must not acknowledge free text.
+    note_outputs = [saved_note] if saved_note is not None and action not in ("favorite", "undo") else []
 
     def submit(request: gr.Request, *values: Any) -> tuple[Any, ...]:
         *args, previous = values
@@ -197,6 +252,8 @@ def bind_review_action(
         updated = _gallery_stamp(queue) if isinstance(queue, list) else gr.skip()
         # The client only needs a new nonce, not the stored request key.
         nonce = hashlib.sha256(key.encode()).hexdigest() if confirmed else gr.skip()
+        if note_outputs:
+            result = (*result, json.dumps([nonce, *target]) if confirmed else gr.skip())
         if queue_receipt is not None:
             # A timed-out POST may have committed. Leave the displayed selection
             # alone but require a fresh queue on the next successful vote.
@@ -204,7 +261,8 @@ def bind_review_action(
         return (*result, updated, nonce)
 
     button.click(
-        fn=submit, inputs=[*inputs, *state, receipt], outputs=[*outputs, *state, stamp, receipt],
+        fn=submit, inputs=[*inputs, *state, receipt], outputs=[*outputs, *note_outputs, *state, stamp, receipt],
+        js=_SUBMIT_NOTE_JS if note_outputs else None,
         concurrency_limit=1, concurrency_id="candidate-rating", trigger_mode="once",
     )
 
@@ -223,7 +281,8 @@ REVIEW_SHORTCUTS_JS = """
         const undo = event.ctrlKey && event.key.toLowerCase() === 'z';
         if (event.ctrlKey && !undo) return;
         const active = document.activeElement;
-        if (['INPUT', 'TEXTAREA', 'SELECT'].includes(active?.tagName) || active?.isContentEditable) return;
+        if (!active?.closest('#review-order') &&
+            (['INPUT', 'TEXTAREA', 'SELECT'].includes(active?.tagName) || active?.isContentEditable)) return;
         const elemId = undo ? 'undo-btn' : buttonByKey[event.key];
         if (!elemId) return;
         const button = document.querySelector(`#${elemId} button`) || document.getElementById(elemId);

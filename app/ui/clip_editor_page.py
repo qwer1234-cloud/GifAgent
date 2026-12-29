@@ -137,6 +137,12 @@ function startPlayer(t, end=null) {
   byId('timeline').max=source.duration_sec||1; drawClock(lastTime);
   if(source.online) loadMedia(url('/media'),lastTime,false);
 }
+function rememberSegment(segment) {
+  // A manual cut or a different history row may have been chosen from a candidate link.
+  const owner=segment.candidate_id ? {candidate_id:segment.candidate_id} : {source_id:source.source_id};
+  const params=new URLSearchParams({...owner,edit_id:segment.edit_id});
+  history.replaceState(null,'',location.pathname+'?'+params);
+}
 function drawList() {
   const list=byId('list');list.replaceChildren();byId('empty').hidden=Boolean(segments.length);
   byId('count').textContent=segments.length?'('+segments.length+')':'';
@@ -147,7 +153,7 @@ function drawList() {
     time.className='time';time.textContent=fmt(s.start_sec)+' – '+fmt(s.end_sec)+' s';
     name.className='name';name.textContent=s.label || (s.candidate_id?'候选精调':'人工补标');
     button.classList.toggle('active',s.edit_id===draft?.edit_id);button.append(time,name);li.append(button);list.append(li);
-    button.onclick=()=>{choose(s);stopAt=previewRange?.end_sec??null;seek(previewRange?.start_sec??s.start_sec);};
+    button.onclick=()=>{choose(s);rememberSegment(s);stopAt=previewRange?.end_sec??null;seek(previewRange?.start_sec??s.start_sec);};
   }
 }
 function choose(s, keepPreview=false) {
@@ -165,10 +171,16 @@ function manual(t, end) {
   return {edit_id:crypto.randomUUID().replaceAll('-',''),label:'',start_sec:Number(t.toFixed(6)),end_sec:Number(coord(right).toFixed(6))};
 }
 function display(snap, opts={}) {
+  const linked=snap.segments.find(s=>s.edit_id===opts.edit_id);
+  if(opts.edit_id!=null && (!linked || linked.source_id!==snap.source.source_id ||
+      (snap.candidate && linked.candidate_id!==snap.candidate.candidate_id))) {
+    byId('path').value=snap.source.video_path;
+    throw Error('找不到与当前原片和候选匹配的已保存区间。请重新打开原片并选择区间。');
+  }
   source=snap.source; candidate=snap.candidate||null; segments=snap.segments;
   byId('workspace').hidden=false;byId('relink').hidden=source.online;byId('path').value=source.video_path;
   byId('sourceInfo').textContent=source.video_path||'未记录原片路径';
-  const old=segments.find(s=>s.edit_id===opts.edit_id)||(candidate&&segments.find(s=>s.candidate_id===candidate.candidate_id));
+  const old=linked||(candidate&&segments.find(s=>s.candidate_id===candidate.candidate_id));
   let next=old;
   if(!next && candidate) {
     next=manual(candidate.start_sec,candidate.end_sec);
@@ -232,7 +244,15 @@ byId('newCut').onclick=()=>{const t=current();player.pause();stopAt=null;choose(
 byId('save').onclick=()=>action(async()=>{
   const payload={...windowInput(),label:byId('label').value,edit_id:draft.edit_id||null,candidate_id:draft.candidate_id||null,revision:draft.revision||null};
   const saved=await jsonRequest(url('/segments'),payload);
-  const snap=await jsonRequest(url(''));storeSegments(snap.segments);choose(saved,true);notice('已保存区间。');
+  // The POST is authoritative even if the subsequent history refresh fails.
+  rememberSegment(saved);
+  choose(saved,true);
+  try {
+    const snap=await jsonRequest(url(''));storeSegments(snap.segments);notice('已保存区间。');
+  } catch {
+    storeSegments([...segments.filter(s=>s.edit_id!==saved.edit_id),saved]);
+    notice('已保存区间。列表刷新失败，请刷新页面查看最新记录。',true);
+  }
 });
 async function encode(format) {
   const data={...windowInput(),format};notice('正在从原片导出 '+format.toUpperCase()+'…');byId('result').replaceChildren();
@@ -253,7 +273,9 @@ byId('open').onclick=()=>action(async()=>{
 byId('relink').onclick=()=>action(async()=>{
   const video_path=byId('path').value.trim();if(!video_path)throw Error('请填写找回的原片路径');
   const snap=await jsonRequest(url('/relink'),{video_path});
-  snap.candidate=candidate;display(snap,{edit_id:draft?.edit_id,t:lastTime});notice('已关联原片。');
+  if(candidate?.candidate_id===draft?.candidate_id) snap.candidate=candidate;
+  display(snap,{edit_id:draft?.revision ? draft.edit_id : null,t:lastTime});
+  notice('已关联原片。');
 });
 byId('csvIn').onclick=()=>byId('csvFile').click();
 byId('csvFile').onchange=()=>action(async()=>{

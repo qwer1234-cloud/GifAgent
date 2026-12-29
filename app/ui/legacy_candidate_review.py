@@ -20,6 +20,7 @@ from app.ui.review_actions import (
     REVIEW_SHORTCUTS_JS as REVIEW_SHORTCUTS_JS,
     bind_folder_loader,
     bind_gallery_selection,
+    bind_note_drafts,
     bind_review_action,
     post_review,
     refresh_after_undo,
@@ -1374,6 +1375,7 @@ with gr.Blocks(title="GifAgent") as app:
         bind_gallery_selection(gallery, select_candidate, page_items_state, stamp, selection_outputs)
 
         receipt = gr.Textbox(value="", visible=False, interactive=False)
+        saved_note = bind_note_drafts(candidate_id_input, note_input, selected_artifact_path_state)
         bind_review_action(
             undo_btn, "undo", undo_and_refresh, receipt, stamp,
             inputs=[page_slider, filter_dropdown, folder_dropdown, review_root_input],
@@ -1390,6 +1392,7 @@ with gr.Blocks(title="GifAgent") as app:
         ):
             bind_review_action(
                 button, action, rate_and_advance, receipt, stamp,
+                saved_note=saved_note,
                 inputs=[
                     candidate_id_input, note_input, selected_artifact_path_state,
                     page_slider, filter_dropdown, folder_dropdown, review_root_input,

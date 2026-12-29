@@ -5,6 +5,7 @@ import gradio as gr
 import httpx
 import pytest
 from gradio.helpers import special_args
+from app.ui.review_order import ReviewOrder
 
 from tests.test_candidate_review_retries import review as review_api
 
@@ -56,8 +57,11 @@ def _click(handler, button="like-btn", *, session="browser-a", receipt="", note=
         args = [0, "candidate", "test", "root"]
     else:
         args = [candidate, note, artifact, 0, "candidate", "test", "root", []]
-        if len(fn.inputs) == 11:  # Only the workbench carries its local queue.
+        if len(fn.inputs) == 12:  # Only the workbench carries its local queue.
             args.append(items or [])
+    if len(fn.inputs) in (7, 12):
+        assert isinstance(fn.inputs[-3].value, ReviewOrder)
+        args.append(ReviewOrder(folder="test"))
     if len(fn.inputs) == len(args) + 2:
         assert isinstance(fn.inputs[-2], gr.State) and fn.inputs[-2] is fn.outputs[-3]
         args.append(receipt if queue_receipt is None else queue_receipt)
@@ -99,7 +103,7 @@ def test_lost_api_and_browser_replies_reuse_the_same_action(screen, requests, bu
 
 def _check_failure_outputs(fn, failed):
     for component, value in zip(fn.outputs[1:], failed[1:], strict=True):
-        if len(fn.inputs) in (6, 11) and component is fn.outputs[-3]:
+        if len(fn.inputs) in (7, 12) and component is fn.outputs[-3]:
             assert isinstance(component, gr.State)
             assert value is None  # Invalidate local advances without changing the visible queue.
         else:
@@ -130,8 +134,10 @@ def test_all_buttons_share_one_browser_receipt_and_queue(screen):
     for name in ("neutral-btn", "dislike-btn", "favorite-btn", "like-btn", "undo-btn"):
         fn = handler(name)
         assert fn.inputs[-1] is receipt and fn.outputs[-1] is receipt
-        if len(like.inputs) == 11:
+        if len(like.inputs) == 12:
             assert fn.inputs[-2] is like.inputs[-2] is fn.outputs[-3]
+            # Order state follows the 13 review outputs, before the optional note receipt.
+            assert fn.inputs[-3] is like.inputs[-3] is fn.outputs[13]
         assert fn.concurrency_limit == 1 and fn.concurrency_id == "candidate-rating"
         assert fn.trigger_mode == "once"
     assert "event.repeat" in module.REVIEW_SHORTCUTS_JS
@@ -175,18 +181,24 @@ def test_conflict_never_advances_or_retries_with_new_key(screen, requests, monke
     assert len(sent) == 1 and out[5] == gr.skip() and out[-1] == gr.skip()
 
 
+def _page_loader(blocks, rate):
+    page, = [f for f in blocks.fns.values() if any(i == rate.inputs[3]._id for i, _ in f.targets)]
+    if len(rate.inputs) == 12:
+        return page, ("folder", "candidate", ReviewOrder(), "", 0)
+    return page, (0, "candidate", "folder")
+
+
 def test_late_failure_cannot_pair_an_old_id_with_a_newer_preview(screen, monkeypatch):
     module, handler = screen
     blocks = handler.blocks
     rate = handler("like-btn")
     gallery = rate.outputs[1]
     select, = [f for f in blocks.fns.values() if (gallery._id, "select") in f.targets]
-    page = next(f for f in blocks.fns.values() if len(f.outputs) >= 4 and f.outputs[0] is gallery
-                and len(f.inputs) == 3)
+    page, page_args = _page_loader(blocks, rate)
     rows = [{"candidate_id": x, "artifact_path": x + ".gif"} for x in ("A", "B")]
     monkeypatch.setattr(module, "safe_preview_path", lambda path: path)
     monkeypatch.setattr(module, "load_candidate_page", lambda *a, **kw: ([], "ok", gr.update(), rows))
-    stamp = page.fn(0, "candidate", "folder")[-1]
+    stamp = page.fn(*page_args)[-1]
     visible = {}
 
     def render(outputs, payload):
@@ -398,9 +410,8 @@ def test_gallery_never_selects_new_item_at_old_browser_index(screen, monkeypatch
     after = before[1:]
     monkeypatch.setattr(module, "load_candidate_page",
                         lambda *a, **kw: ([], "loaded", gr.update(), before))
-    page = next(f for f in blocks.fns.values() if len(f.outputs) >= 4 and f.outputs[0] is gallery
-                and len(f.inputs) == 3)
-    loaded = page.fn(0, "candidate", "folder")
+    page, page_args = _page_loader(blocks, rate)
+    loaded = page.fn(*page_args)
     assert loaded[3] == before
     event = gr.SelectData(gallery, {"index": 0, "value": None})
 
@@ -415,7 +426,7 @@ def test_gallery_never_selects_new_item_at_old_browser_index(screen, monkeypatch
         assert not selection[0] and not selection[3] and "reload" in selection[1].lower()
     # Rows without a file don't render a gallery tile and cannot consume its index.
     before.insert(0, {"candidate_id": "no-file"})
-    loaded = page.fn(0, "candidate", "folder")
+    loaded = page.fn(*page_args)
     assert choose(before)[0] == "A"
 
 
@@ -465,8 +476,9 @@ def test_folder_boundary_retries_are_valid_and_undo_restores_choices(
     async def run():
         inputs = [str(root), "candidate"] if len(loader.outputs) > 4 else [str(root)]
         loaded = await call(loader, inputs + [None] * (len(loader.inputs) - len(inputs)))
+        select_inputs = [alpha, "candidate"] + [None] * (len(select.inputs) - 2)
         if loaded[0]["value"] is None:
-            await call(select, [alpha, "candidate"])
+            await call(select, select_inputs)
         else:
             assert state[rate.outputs[4]._id][0]["candidate_id"] == "A"
         args = ["A", "", str(root / "alpha/A.gif"), 0, "candidate", alpha, str(root), None]
@@ -485,11 +497,11 @@ def test_folder_boundary_retries_are_valid_and_undo_restores_choices(
         assert after[0] == "Undo: undone"
         assert {value for _, value in state[dropdown._id].choices} == ({alpha, beta} if cross_folder else {alpha})
         if cross_folder:
-            assert (await call(select, [alpha, "candidate"]))[4] == "A"
+            assert (await call(select, select_inputs))[4] == "A"
         else:
             assert after[5] == "A"
-        if len(rate.inputs) == 11:
-            assert after[-4] == (2 if cross_folder else 1)
+        if len(rate.inputs) == 12:
+            assert after[12] == (2 if cross_folder else 1)
 
     asyncio.run(run())
     assert calls == [(200, None), (200, "true")] * 2

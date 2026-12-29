@@ -18,7 +18,8 @@ def run_ui(root: Path, source: Path = REPO) -> None:
     for name in ("state.json", "browser.json", "selection.webp", "review-before.png",
                  "review-liked.png", "review-undone.png", "settings-saved.png", "clip-export.png",
                  "today.png", "search.png", "collection.png", "queue-cancel.png", "lab.png",
-                 "favorites.png", "clip-preview.png", "memory-protected.png", "memory-open.png"):
+                 "favorites.png", "clip-preview.png", "memory-protected.png", "memory-open.png",
+                 "review-recommended.png", "review-timeline.png", "clip-reloaded.png"):
         if not (root / name).stat().st_size:
             raise RuntimeError(f"Missing browser evidence: {name}")
     report = json.loads((root / "browser.json").read_text(encoding="utf-8"))

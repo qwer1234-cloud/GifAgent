@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -21,14 +22,18 @@ from app.ui.preview_paths import candidate_thumbnail, preview_path as safe_previ
 from app.ui.review_actions import (
     REVIEW_SHORTCUTS_JS as REVIEW_SHORTCUTS_JS,
     REPLAYED_RATING,
+    _gallery_stamp,
     bind_folder_loader,
     bind_gallery_selection,
+    bind_note_drafts,
     bind_review_action,
     post_review,
     refresh_after_undo,
     retain_previous_folder,
+    visible_rows,
     with_gallery_stamp,
 )
+from app.ui.review_order import FILTER_HINT, RECOMMENDED, TIME, TIME_HINT, ReviewOrder
 from app.ui.review_display import (
     _folder_label,
     _safe_float,
@@ -590,6 +595,77 @@ def undo_and_refresh(
     )
 
 
+def _ordered_view(
+    state: ReviewOrder, rows: list[dict], cards, folder, status, **options,
+):
+    """Reorder existing thumbnails and update the displayed ID, path and preload together."""
+    state, items, selected = state.display(rows, folder, status, **options)
+    tiles = {row["candidate_id"]: card for row, card in zip(visible_rows(rows), cards)}
+    arranged = [(r["candidate_id"], tiles[r["candidate_id"]]) for r in items if r["candidate_id"] in tiles]
+    index = next((i for i, (cid, _) in enumerate(arranged) if cid == selected), None)
+    state = replace(state, cards=tuple(card for _, card in arranged))
+    gallery = gr.update(value=list(state.cards), selected_index=index)
+    current = next((row for row in items if row["candidate_id"] == selected), None)
+    selection = (selection_values_with_next(current, items) if current
+                 else select_first_candidate_with_next(items))
+    pending = state.status == "candidate"
+    hint = state.hint if state.mode == RECOMMENDED and items else TIME_HINT
+    control = gr.update(value=state.mode if pending else TIME, interactive=pending and bool(items),
+                        info=hint if pending else FILTER_HINT)
+    return gallery, items, selection, state, control
+
+
+def _load_ordered_page(folder, status, state: ReviewOrder, selected, page=0):
+    cards, info, slider, rows = load_candidate_page(int(page), filter_status=status, folder=folder)
+    gallery, items, selection, state, control = _ordered_view(
+        state.remember(selected), rows, cards, folder, status, reload=True,
+    )
+    return gallery, info, slider, items, *selection, state, control
+
+
+def _switch_order(mode, rows, state: ReviewOrder, selected, folder, status, stamp):
+    if (state.folder != folder or status != state.status or stamp != _gallery_stamp(rows)
+            or status != "candidate" or mode not in (TIME, RECOMMENDED)):
+        # A delayed event cannot apply a previous folder's browser index to a newer list.
+        return (gr.skip(), "列表已变化，请确认当前目录后重试。", *(gr.skip() for _ in range(8)),
+                gr.update(value=state.mode if state.status == "candidate" else TIME))
+    gallery, items, selection, state, control = _ordered_view(
+        state.remember(selected), rows, state.cards, folder, status, switch=mode,
+    )
+    return gallery, gr.skip(), gr.skip(), items, *selection, state, control
+
+
+def _ordered_action(callback, *, undo=False):
+    """Adapt the existing workbench action tuple without changing write/retry semantics."""
+    def invoke(*args, **kwargs):
+        *original, state = args
+        result = list(callback(*original, **kwargs))
+        if not isinstance(result[4], list):
+            return *result, gr.skip(), gr.skip()
+        if undo:
+            status, folder = original[1:3]
+            folder_update, preload = result[10], 9
+            advance = ""
+            refresh = False
+        else:
+            status, folder = original[5:7]
+            folder_update, preload = result[9], 11
+            state = state.remember(original[0])
+            refresh = kwargs.get("refresh_queue") or result[0] == REPLAYED_RATING
+            advance = "" if refresh else result[5]
+        folder = folder_update.get("value", folder)
+        gallery, items, selection, state, control = _ordered_view(
+            state, result[4], result[1], folder, status, advance=advance, undo=undo, reload=refresh,
+        )
+        result[1], result[4] = gallery, items
+        if items:
+            result[5:9] = selection[:4]
+            result[preload] = selection[4]
+        return *result, state, control
+
+    return invoke
+
+
 # ---------------------------------------------------------------------------
 # CSS / JS constants (used by workbench.launch_kwargs)
 # ---------------------------------------------------------------------------
@@ -674,6 +750,10 @@ def build_review_tab() -> dict:
                     interactive=False,
                     scale=1,
                 )
+            review_order = gr.Radio(
+                choices=[("时间顺序", TIME), ("推荐优先", RECOMMENDED)], value=TIME,
+                label="审核顺序", info=TIME_HINT, elem_id="review-order", interactive=False,
+            )
             gallery = gr.Gallery(
                 label="Candidate GIFs - liked | disliked | unrated - click to select",
                 columns=None, object_fit="contain", allow_preview=False,
@@ -721,6 +801,7 @@ def build_review_tab() -> dict:
 
     info_text = gr.Markdown("")
     page_items_state = gr.State([])
+    order_state = gr.State(ReviewOrder())
     folder_choices_state = gr.State([])
     # Return the displayed ID and expected path in the same browser response.
     # Server-side state alone can advance to the next file before the UI does.
@@ -734,39 +815,51 @@ def build_review_tab() -> dict:
         candidate_id_input, selected_label, selected_preview,
         selected_artifact_path_state, next_preview_preload,
     ]
-    page_outputs = [gallery, info_text, page_slider, page_items_state, *selection_outputs, stamp]
+    order_outputs = [order_state, review_order]
+    page_outputs = [gallery, info_text, page_slider, page_items_state, *selection_outputs, *order_outputs, stamp]
+    queue = {"concurrency_id": "candidate-rating", "concurrency_limit": 1}
 
     bind_folder_loader(
-        load_folders_btn, load_folder_choices, load_folder_page,
+        load_folders_btn, load_folder_choices, _load_ordered_page,
         [review_root_input, filter_dropdown, folder_choices_state],
         [folder_dropdown, folder_choices_state, remaining_folder_count], page_outputs,
+        page_inputs=(order_state, candidate_id_input),
     )
 
-    page_slider.change(
-        fn=with_gallery_stamp(refresh_page),
-        inputs=[page_slider, filter_dropdown, folder_dropdown], outputs=page_outputs,
+    page_inputs = [folder_dropdown, filter_dropdown, order_state, candidate_id_input]
+    page_slider.input(
+        fn=with_gallery_stamp(_load_ordered_page),
+        inputs=[*page_inputs, page_slider], outputs=page_outputs, **queue,
     )
     filter_dropdown.change(
-        fn=with_gallery_stamp(lambda f, folder: refresh_page(0, f, folder)),
-        inputs=[filter_dropdown, folder_dropdown], outputs=page_outputs,
+        fn=with_gallery_stamp(_load_ordered_page),
+        inputs=page_inputs, outputs=page_outputs, **queue,
     )
     folder_dropdown.input(
-        fn=with_gallery_stamp(lambda folder, f: load_folder_page(folder, f)),
-        inputs=[folder_dropdown, filter_dropdown], outputs=page_outputs,
+        fn=with_gallery_stamp(_load_ordered_page),
+        inputs=page_inputs, outputs=page_outputs, **queue,
     )
-    bind_gallery_selection(gallery, select_candidate, page_items_state, stamp, selection_outputs)
+    review_order.input(
+        fn=with_gallery_stamp(_switch_order),
+        inputs=[review_order, page_items_state, order_state, candidate_id_input, folder_dropdown,
+                filter_dropdown, stamp],
+        outputs=page_outputs, **queue,
+    )
+    bind_gallery_selection(gallery, select_candidate, page_items_state, stamp, selection_outputs,
+                           concurrency_id="candidate-rating")
 
     receipt = gr.Textbox(value="", visible=False, interactive=False)
+    saved_note = bind_note_drafts(candidate_id_input, note_input, selected_artifact_path_state)
     queue_receipt = gr.State(value="")
     bind_review_action(
-        undo_btn, "undo", undo_and_refresh, receipt, stamp,
+        undo_btn, "undo", _ordered_action(undo_and_refresh, undo=True), receipt, stamp,
         queue_receipt=queue_receipt,
-        inputs=[page_slider, filter_dropdown, folder_dropdown, review_root_input],
+        inputs=[page_slider, filter_dropdown, folder_dropdown, review_root_input, order_state],
         outputs=[
             feedback_output, gallery, info_text, page_slider,
             page_items_state, candidate_id_input, selected_label,
             selected_preview, selected_artifact_path_state, next_preview_preload,
-            folder_dropdown, folder_choices_state, remaining_folder_count,
+            folder_dropdown, folder_choices_state, remaining_folder_count, *order_outputs,
         ],
     )
     for button, action in (
@@ -774,22 +867,24 @@ def build_review_tab() -> dict:
         (dislike_btn, "dislike"), (skip_btn, "favorite"),
     ):
         bind_review_action(
-            button, action, rate_and_advance, receipt, stamp,
-            queue_receipt=queue_receipt,
+            button, action, _ordered_action(rate_and_advance), receipt, stamp,
+            queue_receipt=queue_receipt, saved_note=saved_note,
             inputs=[
                 candidate_id_input, note_input, selected_artifact_path_state,
                 page_slider, filter_dropdown, folder_dropdown, review_root_input,
-                folder_choices_state, page_items_state,
+                folder_choices_state, page_items_state, order_state,
             ],
             outputs=[
                 feedback_output, gallery, info_text, page_slider,
                 page_items_state, candidate_id_input, selected_label,
                 selected_preview, selected_artifact_path_state, folder_dropdown,
-                folder_choices_state, next_preview_preload, remaining_folder_count,
+                folder_choices_state, next_preview_preload, remaining_folder_count, *order_outputs,
             ],
         )
 
     return {
+        "review_order": review_order,
+        "order_state": order_state,
         "gallery": gallery,
         "folder_dropdown": folder_dropdown,
         "remaining_folder_count": remaining_folder_count,

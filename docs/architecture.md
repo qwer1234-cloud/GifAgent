@@ -28,7 +28,13 @@
 
 ### 从工作台到原片
 
+[审核页](../app/ui/tabs/review.py)从候选接口读取目录的时间顺序。[审核顺序](../app/ui/review_order.py)只在工作台会话中保存两种查看顺序及各自的位置。切到推荐时沿用同一批候选和缩略图，按候选 ID 同步高亮、预览、下一张预加载和反馈目标。评分仍检查实际文件路径、画廊顺序和提交回执。重新载入目录时重新读取分数和区间，切目录时重建列表。
+
+工作台与旧版候选审核页共用[备注草稿与操作回执](../app/ui/review_actions.py)。草稿保存在浏览器当前页面，按候选 ID 和文件路径区分。收到普通评分成功回执时，只清理该次提交的草稿。收藏沿用固定标记，不能消费普通评分的备注。
+
 审核选中候选后，[原片精调](../app/routers/clip_edits.py)根据候选和来源记录确定文件。来源重关联、修订号检查与 CSV 交换由[区间服务](../app/services/clip_edits.py)处理。浏览器向前后各扩三秒时只改变播放范围。保存写 `clip_edit_segments`，导出则将当前选区交给[共用导出函数](../app/pipeline/clip_export.py)。两者独立，均保留候选的原始区间。
+
+[编辑页](../app/ui/clip_editor_page.py)在保存成功或点选历史记录时，将当前地址更新为记录所属的 `candidate_id` 或 `source_id` 与 `edit_id`。刷新时核对来源和候选。带有明确编辑 ID 的链接失效时提示重新选择，避免用默认区间继续导出。仅调整尚未保存的输入值不会创建新记录。
 
 [收藏检索](../app/routers/favorite_search.py)从已有收藏出发，在指定新原片中查找相似窗口。搜索结果可以送入质量检查或打开精调页面。队列里另有[收藏重排](../app/services/favorite_rank.py)，它只调整现有候选的先后。搜索页的[同片建议](agent-memory.md)只读原分、检索特征和有效反馈，三个入口各自触发。
 
@@ -39,6 +45,8 @@
 3. [worker.py](../app/task_engine/worker.py)领取阶段。[适配器](../app/task_engine/adaptive_adapter.py)将配置快照和输入清单传给 [脚本入口](../scripts/test_video_adaptive.py)。打包后启动器通过 `--run-script` 执行脚本，相关依赖列在 [build_exe.spec](../build_exe.spec)。
 4. [命令行入口](../app/pipeline/cli.py)选择模式。直接模式由 [direct.py](../app/pipeline/direct.py)在进程内串联阶段。分阶段模式由 [stage_io.py](../app/pipeline/stage_io.py)管理日志、临时配置、调度和恢复。两者复用 [阶段实现](../app/pipeline/stages/)与清单读写。阶段从声明的上游产物读取输入，产物身份由 [identity.py](../app/task_engine/artifacts/identity.py)计算。
 5. 发现视频 `discover`、采样 `sample`、视觉评分 `vlm`、精采样 `refine`、合成 `synthesize`、排序去重 `rank_dedup` 依次决定后续候选。按片段编码 `gif_clip` 后，`materialize` 汇总多个片段及阶段状态，在导出目录锁内处理发布、结果清单和书签。对照总数时应分别记录候选数、编码成功数、发布数和入库数。
+
+排序阶段的[时序扫描](../app/services/temporal_evidence.py)在连续计算两对相邻帧时，复用共享帧的归一化 HSV 直方图和 Canny 边缘图。复用要求同一次扫描且为同一帧对象。遇到已有帧对缓存或本次扫描结束即释放，原有解码帧缓存和帧对缓存的生命周期不变。光流、运动补偿、窗口选择和编码继续走原路径。
 
 [命令行工作线程](../scripts/task_worker.py)输出的 `Processed N stages` 按本轮实际领取的阶段次数统计，重试会再次计数。初始化、处理取消命令和补做任务推进都可以唤醒其他线程，但不增加这个数。排查疑似重复执行时，对照 `task_stages.attempt_count` 和 `stage.claimed` 事件。成品数量另看发布记录。
 
@@ -92,7 +100,7 @@ $py = '.\.venv\Scripts\python.exe'
 
 `check`、`ui` 和 `full` 从 Git 列出的已跟踪及未忽略新增文件中复制应用、脚本、测试、配置和验证入口。副本不带运行数据、安装版、模型或备份。程序退出时清理本次临时副本，证据保留在命令打印的 `scratch/verify_*`。报告的 `head` 是参考提交，`source_sha256` 对应 `files.json` 列出的实际文件。退出码 0 表示已选检查通过，1 表示检查失败，2 表示环境不满足、存在跳过或源码变化等情况。
 
-浏览器检查使用独立端口、临时 SQLite、合成媒体和本地模型替身。队列页检查创建与取消请求，任务执行由独立测试覆盖。离线审计针对加载了钩子的 Python 进程，不能代替系统级网络隔离。真实模型质量、保留验证集、外部播放器、安装版及发布仍须单独验收。
+浏览器检查使用独立端口、临时 SQLite、合成媒体和本地模型替身。对照 `review-timeline.png` 与 `review-recommended.png` 和 `ui/state.json` 可以核对返回位置、备注、键盘评分目标与撤销。精调会在刷新前后分别导出 WebP，比对字节并检查同值保存只有一条记录。队列页检查创建与取消请求，任务执行由独立测试覆盖。离线审计针对加载了钩子的 Python 进程，不能代替系统级网络隔离。真实模型质量、保留验证集、外部播放器、安装版及发布仍须单独验收。
 
 ### 单项排错
 

@@ -83,13 +83,30 @@ def _resize(frame: np.ndarray, width: int) -> tuple[np.ndarray, np.ndarray]:
     return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
 
 
+class _FrameFeatures:
+    __slots__ = ("frame", "histogram", "edges")
+
+    def __init__(self, frame: TemporalFrame) -> None:
+        self.frame = frame
+        self.histogram = cv2.calcHist([frame.hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+        cv2.normalize(self.histogram, self.histogram)
+        self.edges = cv2.Canny(frame.gray, 60, 140)
+
+
 def _pair(previous: TemporalFrame, current: TemporalFrame, motion_compensation: bool) -> TemporalPairEvidence:
-    hist_a = cv2.calcHist([previous.hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
-    hist_b = cv2.calcHist([current.hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
-    cv2.normalize(hist_a, hist_a)
-    cv2.normalize(hist_b, hist_b)
-    histogram_distance = float(cv2.compareHist(hist_a, hist_b, cv2.HISTCMP_BHATTACHARYYA))
-    edge_distance = float(np.mean(cv2.Canny(previous.gray, 60, 140) != cv2.Canny(current.gray, 60, 140)))
+    """Measure one independently decoded pair without retaining either frame's features."""
+    evidence, _ = _pair_with_features(previous, current, motion_compensation, None)
+    return evidence
+
+
+def _pair_with_features(
+    previous: TemporalFrame, current: TemporalFrame, motion_compensation: bool,
+    last: _FrameFeatures | None,
+) -> tuple[TemporalPairEvidence, _FrameFeatures]:
+    before = last if last is not None and last.frame is previous else _FrameFeatures(previous)
+    after = _FrameFeatures(current)
+    histogram_distance = float(cv2.compareHist(before.histogram, after.histogram, cv2.HISTCMP_BHATTACHARYYA))
+    edge_distance = float(np.mean(before.edges != after.edges))
     luma_change = float(np.mean(cv2.absdiff(previous.gray, current.gray)) / 255.0)
     transform: np.ndarray | None = None
     inlier_ratio = 0.0
@@ -113,7 +130,7 @@ def _pair(previous: TemporalFrame, current: TemporalFrame, motion_compensation: 
         current.timestamp_s, previous.gray, current.gray, histogram_distance, edge_distance, luma_change,
         float(np.mean(residual_map) / 255.0), inlier_ratio, float(transform[0, 2]), float(transform[1, 2]),
         float(math.hypot(transform[0, 0], transform[1, 0])), residual_map,
-    )
+    ), after
 
 
 class TemporalEvidenceCache:
@@ -261,9 +278,14 @@ class TemporalEvidenceCache:
         if not frames:
             raise TemporalMediaError("OpenCV could not decode requested source video samples")
         pairs: list[TemporalPairEvidence] = []
+        # Only adjacent new pairs can share an endpoint. Keep its arrays local
+        # to this scan so they never accumulate in the video-wide caches.
+        last: _FrameFeatures | None = None
         for previous, current in zip(frames, frames[1:]):
             pair_key = (identity, config.fps, config.width, config.motion_compensation, current.sample_index)
             if pair_key not in self._pairs:
-                self._pairs[pair_key] = _pair(previous, current, config.motion_compensation)
+                self._pairs[pair_key], last = _pair_with_features(previous, current, config.motion_compensation, last)
+            else:
+                last = None
             pairs.append(self._pairs[pair_key])
         return TemporalEvidence(start_s, end_s, config.fps, config.width, frames, tuple(pairs))

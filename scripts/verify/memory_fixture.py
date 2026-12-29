@@ -24,11 +24,13 @@ def populate(conn: sqlite3.Connection, directory: Path) -> None:
             image.save(file)
             src = f"source-{film}"
             status = ("disliked", "neutral", "liked")[kind] if film else "candidate"
+            # Make the target's timeline distinct from both original and suggested ranks.
+            start = (pos if film else 4 - pos) * 2
             conn.execute(
                 """INSERT INTO candidate_gifs(candidate_id,source_run_id,source_run_candidate_id,
                    source_video_sha256,source_video_path,start_sec,end_sec,
                    artifact_path,preview_path,final_score,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                (cid, "memory-fixture", cid, src, src + ".mp4", pos * 2, pos * 2 + 1.5, str(file),
+                (cid, "memory-fixture", cid, src, src + ".mp4", start, start + 1.5, str(file),
                  str(file), .53 - .005 * pos, status))
             v = np.zeros(REQUIRED_EMBEDDING_DIM, dtype=np.float32)
             v[kind] = 1

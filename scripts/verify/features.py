@@ -47,13 +47,15 @@ FEATURES = {
          "test_gif*.py", "test_potplayer_bookmarks.py", "test_candidate_capture*.py"),
     ),
     "review": Feature(
-        "审核 → 加载目录 → 评分、收藏、撤销", "app/ui/tabs/review.py", "评分后自动前进，重试不重复写，撤销恢复候选",
+        "审核 → 时间顺序与推荐 → 评分、收藏、撤销", "app/ui/tabs/review.py",
+        "默认按时间，可切回原位置，草稿按候选隔离，评分后自动前进，重试不重复写，撤销恢复候选",
         ("test_review*.py", "test_active_review*.py", "test_candidate_review*.py", "test_candidates_api.py",
          "test_candidate_identity.py", "test_candidate_materialization.py", "test_candidate_preview_paths.py",
          "test_favorite_review.py", "test_favorite_correction_recovery.py", "test_ui_refresh.py"),
     ),
     "editor": Feature(
-        "原片精调与补标 → 预览、保存、导出", "app/routers/clip_edits.py", "上下文预览不改选区，导出保持所选时长",
+        "原片精调与补标 → 预览、保存、导出", "app/routers/clip_edits.py",
+        "上下文预览不改选区，保存刷新恢复同一条记录，重导保持所选区间",
         ("test_clip_edits.py", "test_clip_editor_context.py", "test_candidate_preview_paths.py"),
     ),
     "search": Feature(

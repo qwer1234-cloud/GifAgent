@@ -70,19 +70,24 @@ def verify_state(runtime: Path, evidence: Path, calls: list[str]) -> None:
         raise AssertionError(f"Browser checks or saved provider failed: {calls}")
     with closing(sqlite3.connect(runtime / "data/library.db")) as db:
         ratings = db.execute(
-            """SELECT e.target_id, e.rating, e.undone_at IS NOT NULL, c.status
+            """SELECT e.target_id, e.rating, e.undone_at IS NOT NULL, c.status, e.note
                FROM preference_events e JOIN candidate_gifs c ON c.candidate_id=e.target_id
                WHERE c.source_run_id!='memory-fixture'"""
         ).fetchall()
-        if ratings != [(results["first_candidate"], "like", 1, "candidate")]:
+        if ratings != [(results["first_candidate"], "like", 1, "candidate", "Only for the first clip")]:
             raise AssertionError(f"Expected one undone Like on the first candidate: {ratings}")
         scores = db.execute(
             """SELECT candidate_id, final_score, status FROM candidate_gifs
                WHERE source_run_id='memory-fixture' AND source_video_sha256='source-0' ORDER BY candidate_id"""
         ).fetchall()
+        ordered_votes = db.execute(
+            """SELECT target_id, rating, undone_at IS NOT NULL, note FROM preference_events
+               WHERE target_id LIKE 'memory-0-%'"""
+        ).fetchall()
         if (scores != [(f"memory-0-{i}", .53 - .005 * i, "candidate") for i in range(5)]
-                or db.execute("SELECT COUNT(*) FROM preference_events").fetchone()[0] != 13):
-            raise AssertionError("Memory preview changed a rating or candidate")
+                or ordered_votes != [("memory-0-1", "like", 1, "Separate draft on clip 1")]
+                or db.execute("SELECT COUNT(*) FROM preference_events").fetchone()[0] != 14):
+            raise AssertionError(f"Unexpected review state after switching and undo: {ordered_votes}")
         rows = db.execute("SELECT start_sec, end_sec FROM clip_edit_segments").fetchall()
         if rows != [(4.0, 6.0)]:
             raise AssertionError(f"Unexpected saved bounds: {rows}")
@@ -111,10 +116,10 @@ def verify_state(runtime: Path, evidence: Path, calls: list[str]) -> None:
     (evidence / "selection.webp").write_bytes(export.read_bytes())
     (evidence / "state.json").write_text(json.dumps({
         "candidate_id": ratings[0][0], "rating": ratings[0][1], "undone": bool(ratings[0][2]),
-        "status_after_undo": ratings[0][3],
+        "status_after_undo": ratings[0][3], "submitted_note": ratings[0][4],
         "saved_bounds": rows, "webp_frames": 20, "duration_ms": duration,
         "model_stub_calls": calls, "cancel_requested": jobs[0][0],
-        "memory_preview_unchanged": scores,
+        "memory_preview_unchanged": scores, "undone_recommendation_votes": ordered_votes,
     }, indent=2), encoding="utf-8")
 
 

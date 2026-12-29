@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import weakref
 
 import cv2
 import numpy as np
@@ -11,7 +12,9 @@ import pytest
 from app.services.temporal_evidence import (
     TemporalEvidenceCache,
     TemporalMediaError,
+    TemporalPairEvidence,
     TemporalScanConfig,
+    _pair,
 )
 from app.services.transition_guard import guard_candidate_window
 from tests.test_transition_guard import BASE_CFG
@@ -57,6 +60,70 @@ def test_overlapping_scans_decode_only_missing_samples(tmp_path: Path) -> None:
     assert cache.decoded_frame_count < decoded_after_first * 2
     assert [frame.sample_index for frame in first.frames] == list(range(33))
     assert [frame.sample_index for frame in second.frames] == list(range(16, 48))
+
+
+def test_frame_features_are_reused_only_along_new_pairs(monkeypatch, tmp_path: Path) -> None:
+    video = _write_cache_video(tmp_path / "features.mp4", hard_cut=True)
+    cache = TemporalEvidenceCache()
+    config = TemporalScanConfig(fps=8, width=160)
+    histograms, edges = [], []
+
+    def track(operation, outputs):
+        def measured(*args, **kwargs):
+            result = operation(*args, **kwargs)
+            outputs.append(weakref.ref(result))
+            # At most the two endpoints of the current pair may be live.
+            assert sum(ref() is not None for ref in outputs) <= 2
+            return result
+        return measured
+
+    monkeypatch.setattr(cv2, "calcHist", track(cv2.calcHist, histograms))
+    monkeypatch.setattr(cv2, "Canny", track(cv2.Canny, edges))
+    for start, end, expected in (
+        (1, 2, 9),       # Eight consecutive new pairs share seven endpoints.
+        (0, 3, 18),      # The cached middle breaks reuse into two runs.
+        (0, 3, 0),       # All pairs already cached.
+        (3, 3.125, 2),   # A new scan starts fresh even at a shared endpoint.
+        (4, 4, 0),       # A single frame has no pair.
+    ):
+        histograms.clear()
+        edges.clear()
+        evidence = cache.scan(video, start, end, config)
+        assert evidence.frames
+        assert len(histograms) == len(edges) == expected
+        assert all(ref() is None for ref in histograms + edges)
+
+
+@pytest.mark.parametrize("source_fps", [4, 24])
+def test_reused_features_match_per_pair_pixel_metrics(tmp_path: Path, source_fps: int) -> None:
+    video = _write_cache_video(tmp_path / "metrics.mp4", hard_cut=True, fps=source_fps)
+    cache = TemporalEvidenceCache()
+    config = TemporalScanConfig(fps=8, width=160, motion_compensation=False)
+    duration = 48 / source_fps
+    cache.scan(video, duration / 4, duration / 2, config)
+    evidence = cache.scan(video, 0, duration, config)
+    assert len(evidence.pairs) > 2
+    for before, after, pair in zip(evidence.frames[:-1], evidence.frames[1:], evidence.pairs, strict=True):
+        histograms = []
+        for frame in (before, after):
+            hist = cv2.calcHist([frame.hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+            cv2.normalize(hist, hist)
+            histograms.append(hist)
+        assert pair.histogram_distance == cv2.compareHist(*histograms, cv2.HISTCMP_BHATTACHARYYA)
+        assert pair.edge_distance == np.mean(cv2.Canny(before.gray, 60, 140) != cv2.Canny(after.gray, 60, 140))
+
+
+def test_standalone_pair_matches_the_cached_scan(tmp_path: Path) -> None:
+    """Offline callers that decode their own frames still get a single evidence object."""
+    video = _write_cache_video(tmp_path / "pair.mp4", hard_cut=True)
+    scan = TemporalEvidenceCache().scan(video, 0, 1, TemporalScanConfig(fps=8, width=160))
+    standalone = _pair(scan.frames[1], scan.frames[2], True)
+    assert isinstance(standalone, TemporalPairEvidence)
+    cached = scan.pairs[1]
+    assert standalone.timestamp_s == cached.timestamp_s
+    assert standalone.histogram_distance == cached.histogram_distance
+    assert standalone.edge_distance == cached.edge_distance
+    np.testing.assert_array_equal(standalone.residual_map, cached.residual_map)
 
 
 def test_revisiting_an_earlier_rank_window_reuses_the_same_frames(tmp_path: Path) -> None:
