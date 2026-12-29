@@ -16,30 +16,22 @@ from typing import Any
 
 import pytest
 
+from scripts.verify.loopback import http_stub
+
 
 # ---------------------------------------------------------------------------
 # Deterministic HTTP stubs
 # ---------------------------------------------------------------------------
 
 
-def _free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
 class _StubServer:
     """Minimal HTTP server that returns a canned payload for every request."""
 
     def __init__(self, response_payload: dict, *, status_code: int = 200):
-        self.port = _free_port()
-        self.base_url = f"http://127.0.0.1:{self.port}"
         self.response_payload = response_payload
         self.status_code = status_code
         self.requests: list[dict] = []
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import BaseHTTPRequestHandler
 
         server = self
 
@@ -69,7 +61,9 @@ class _StubServer:
             def log_message(self, *a):
                 pass
 
-        self._server = HTTPServer(("127.0.0.1", self.port), _Handler)
+        self._server = http_stub(_Handler)
+        self.port = self._server.server_port
+        self.base_url = f"http://127.0.0.1:{self.port}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     def start(self):
@@ -84,6 +78,30 @@ class _StubServer:
     def stop(self):
         self._server.shutdown()
         self._server.server_close()
+
+
+def test_chain_stub_keeps_an_allowed_listener_without_rebinding(monkeypatch):
+    # Only bind real ephemeral ports. Simulate the OS returning service port
+    # numbers in its metadata, without ever connecting to those services.
+    assigned = iter([11434, 7861, 49201])
+    bound = []
+    bind = socket.socket.bind
+
+    def ephemeral(sock, address):
+        assert address == ("127.0.0.1", 0)
+        bind(sock, address)
+        bound.append(sock)
+
+    monkeypatch.setattr(socket.socket, "bind", ephemeral)
+    monkeypatch.setattr(socket.socket, "getsockname", lambda sock: ("127.0.0.1", next(assigned)))
+    stub = _StubServer({})
+    try:
+        assert stub.port == 49201
+        assert stub.base_url == "http://127.0.0.1:49201"
+        assert len(bound) == 3 and all(sock.fileno() == -1 for sock in bound[:2])
+        assert stub._server.socket is bound[-1] and bound[-1].fileno() >= 0
+    finally:
+        stub._server.server_close()
 
 
 # ---------------------------------------------------------------------------

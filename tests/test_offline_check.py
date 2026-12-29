@@ -1,15 +1,62 @@
 """The regression runner must not hide attempts to call a real service."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from scripts.check_offline import configure_guard
 from scripts.offline_test_guard import UnexpectedServiceAccess, blocked_reason
+from scripts.verify import loopback
 from tests.loopback_pairs import install_loopback_pair
+
+
+def test_workbench_skips_reserved_ports_and_closes_every_socket(monkeypatch):
+    ports = iter([8000, 7860, 7861, 11434, 11435, 49201])
+    closed = []
+
+    class Listener:
+        def bind(self, address):
+            assert address == ("127.0.0.1", 0)
+            self.address = (address[0], next(ports))
+
+        def getsockname(self):
+            return self.address
+
+    @contextmanager
+    def listener():
+        sock = Listener()
+        try:
+            yield sock
+        finally:
+            closed.append(sock.getsockname()[1])
+
+    monkeypatch.setattr(loopback, "socket", SimpleNamespace(socket=listener))
+    with loopback.bound_socket() as sock:
+        assert sock.getsockname() == ("127.0.0.1", 49201)
+        assert closed == [8000, 7860, 7861, 11434, 11435]
+    assert closed[-1] == 49201
+
+
+def test_http_stub_stops_after_reserved_ports_without_using_a_real_service(monkeypatch):
+    closed = []
+
+    class Stub:
+        def __init__(self, address, handler):
+            assert address == ("127.0.0.1", 0)
+            self.server_port = 11434
+
+        def server_close(self):
+            closed.append(self)
+
+    monkeypatch.setattr(loopback, "HTTPServer", Stub)
+    with pytest.raises(OSError, match="No available loopback port"):
+        loopback.http_stub(object)
+    assert len(set(closed)) == 8
 
 
 def test_internal_pair_retries_reserved_ports_before_connect(monkeypatch):

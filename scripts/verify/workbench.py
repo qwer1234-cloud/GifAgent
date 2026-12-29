@@ -7,7 +7,6 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
-import socket
 import sqlite3
 import subprocess
 import threading
@@ -19,11 +18,12 @@ from PIL import Image
 import uvicorn
 import yaml
 
+from scripts.verify.loopback import bound_socket
+
 
 @contextmanager
 def serve(app: FastAPI) -> Iterator[str]:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
+    with bound_socket() as sock:
         origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=3))
         thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
@@ -163,8 +163,7 @@ def main() -> None:
             from app.ui.candidate_review import app as ui
             from app.ui.workbench import launch_kwargs
 
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", 0))
+            with bound_socket() as sock:
                 port = sock.getsockname()[1]
             kwargs = launch_kwargs()
             kwargs.update(server_port=port, prevent_thread_lock=True, quiet=True, share=False)

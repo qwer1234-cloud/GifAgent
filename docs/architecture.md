@@ -77,6 +77,10 @@ $py = '.\.venv\Scripts\python.exe'
 
 `dev` 包含 MoviePy 循环窗口测试依赖，`agent` 提供可选的 LangChain 适配器。`doctor` 输出解释器与工具路径，并实际启动浏览器。工作台测试优先使用 Playwright 配套 Chromium，在 Windows 上可回退到系统 Edge。精调页面的独立测试还查找本机 Chrome、Edge 或 PATH 中的 Chromium。依赖不足、用例跳过或源码发生变化时，先读失败步骤和日志，再在准备好的新环境中复测。
 
+当前锁文件为 MoviePy 2.2.1 选择了兼容的 Pillow 11.3.0。若已有独立打包环境，请在新的检出目录完成依赖同步和验证，保留原环境用于复查。
+
+如果 Windows 分配的临时端口与本机服务端口重合，[测试监听器](../scripts/verify/loopback.py)会关闭该监听并重新申请。模型替身在成功选定端口后持有原监听，不会先释放再重绑。若 `blocked.log` 仍报告模型端口或工作台端口，请检查失败用例的配置快照和请求目标，保留[离线保护](../scripts/offline_test_guard.py)。
+
 | 要判断什么 | 入口 | 需要看的证据 |
 | --- | --- | --- |
 | 依赖边界、UI 请求与 API 路由是否一致 | `check` | 出错的文件、行号、实际方法和已注册方法 |

@@ -32,18 +32,12 @@ from app.pipeline.stages import vlm as vlm_stage
 
 import pytest
 
+from scripts.verify.loopback import http_stub
+
 
 # ---------------------------------------------------------------------------
 # Deterministic local HTTP stub that mimics Ollama /api/generate for VLM
 # ---------------------------------------------------------------------------
-
-
-def _free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 class _StubServer:
@@ -54,11 +48,9 @@ class _StubServer:
     """
 
     def __init__(self, response_payload: dict):
-        self.port = _free_port()
-        self.base_url = f"http://127.0.0.1:{self.port}"
         self.response_payload = response_payload
         self.requests: list[dict] = []
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import BaseHTTPRequestHandler
 
         server = self
 
@@ -91,7 +83,9 @@ class _StubServer:
             def log_message(self, *a):  # silence
                 pass
 
-        self._server = HTTPServer(("127.0.0.1", self.port), _Handler)
+        self._server = http_stub(_Handler)
+        self.port = self._server.server_port
+        self.base_url = f"http://127.0.0.1:{self.port}"
         self._thread = threading.Thread(
             target=self._server.serve_forever, daemon=True
         )
