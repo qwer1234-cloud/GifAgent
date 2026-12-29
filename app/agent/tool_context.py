@@ -9,7 +9,7 @@ mapping rules live in the host example (``scripts/demo_task_tools.py``).
 
 from __future__ import annotations
 
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -28,19 +28,19 @@ _CURRENT_TOOL_CONTEXT: ContextVar[ToolContext | None] = ContextVar(
 
 @dataclass(frozen=True)
 class ToolContext:
-    """Per-call trusted context for the three task tools."""
+    """Per-call trusted context for the task and memory tools."""
 
     access: AccessContext
     submission: SubmissionContext | None
 
 
-def set_current_tool_context(context: ToolContext | None) -> None:
+def set_current_tool_context(context: ToolContext | None) -> Token[ToolContext | None]:
     """Publish the context for the current call scope (host-side hook)."""
     token = _CURRENT_TOOL_CONTEXT.set(context)
     return token
 
 
-def reset_current_tool_context(token) -> None:
+def reset_current_tool_context(token: Token[ToolContext | None]) -> None:
     _CURRENT_TOOL_CONTEXT.reset(token)
 
 

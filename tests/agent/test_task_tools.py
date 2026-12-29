@@ -102,7 +102,7 @@ def test_tool_schemas_hide_trusted_context():
         ):
             assert forbidden not in schema_json, (tool.name, forbidden)
     names = {tool.name for tool in tools}
-    assert names == {"start_collection", "get_job_status", "get_job_results"}
+    assert names == {"start_collection", "get_job_status", "get_job_results", "extract_clip"}
 
 
 def test_schema_rejects_unknown_and_invalid_arguments(tmp_path):
@@ -437,3 +437,23 @@ def test_envelopes_are_json_serializable(tmp_path):
     assert json.loads(json.dumps(view)) == view
     bad = status.invoke({"job_id": "x" * 64 + "y"})
     assert json.loads(json.dumps(bad)) == bad
+
+
+def test_extract_clip_access_and_input(tmp_path):
+    tools, scope, factory = _make_tools(tmp_path)
+    tool = _tool_map(tools)["extract_clip"]
+    payload = dict(scope_id=scope.scope_id, video="a.mp4", start_s=0, end_s=2)
+    for changes, expected in [
+        ({"video": "../a.mp4"}, "INVALID_ARGUMENT"),
+        ({"video": "unregistered.mp4"}, "INVALID_ARGUMENT"),
+        ({"scope_id": "outside"}, "SCOPE_DENIED"),
+        ({"start_s": 2}, "INVALID_ARGUMENT"),
+        ({"start_s": True}, "INVALID_ARGUMENT"),
+        ({"end_s": float("nan")}, "INVALID_ARGUMENT"),
+        ({"format": "gif", "quality": 90}, "INVALID_ARGUMENT"),
+    ]:
+        assert tool.invoke({**payload, **changes})["error"]["code"] == expected
+    access = AccessContext(namespace=scope.namespace, allowed_scope_ids=frozenset({scope.scope_id}))
+    read_tools = build_task_tools(factory, build_context_provider(ToolContext(access, None)))
+    assert _tool_map(read_tools)["extract_clip"].invoke(payload)["status"] == "error"
+    assert not (tmp_path / "export").exists()

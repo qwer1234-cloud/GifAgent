@@ -178,6 +178,9 @@ def _make_config(work_base: Path, export_base: Path, vlm_port: int, llm_port: in
             "retry_delay_s": 0.0,
         },
         "adaptive": {
+            # This real FFmpeg path uses controlled inference, even on hosts with Lighthouse.
+            "sampling_mode": "timed",
+            "ranking_mode": "base",
             "sample_interval": 2,
             "max_duration": 20,
             "refine_threshold": 0.6,
@@ -390,7 +393,7 @@ def test_three_tools_drive_real_media_chain(tmp_path, monkeypatch):
         # At least one controlled LLM call (frozen snapshot points at stub).
         assert len(harness.llm_stub.requests) >= 1
 
-        # The published GIF is decodable and matches the snapshot hash.
+        # The published clip is animated WebP and matches the snapshot hash.
         status_view = harness.status(job_id)
         assert status_view["status"] == "ok"
         assert status_view["data"]["job_status"] in ("running", "succeeded")
@@ -401,6 +404,33 @@ def test_three_tools_drive_real_media_chain(tmp_path, monkeypatch):
         assert page["data"]["total"] >= 1
         assert page["data"]["results_complete"] is True
         item = page["data"]["items"][0]
+        # Opening the same job through a new tool set can restore a verified
+        # cursor without keeping any of the result objects in memory.
+        from app.agent import AgentMemory
+        from app.agent.tool_context import build_context_provider
+
+        store = tmp_path / "agent.sqlite3"
+        context = ToolContext(harness.access, SubmissionContext(harness.access, "media-read"))
+
+        def fresh():
+            return {t.name: t for t in build_task_tools(
+                lambda: connect_task_db(harness.db_path), build_context_provider(context),
+                memory=AgentMemory(store))}
+
+        result = fresh()["get_job_results"].invoke({"job_id": job_id, "limit": 1})
+        fresh()["get_job_status"].invoke({"job_id": job_id})
+        restored = fresh()["recall_jobs"].invoke({})["data"]["jobs"][0]
+        assert restored["last_page"] == {
+            "offset": 0, "next_offset": result["data"]["next_offset"],
+            "result_snapshot_id": page["data"]["result_snapshot_id"],
+        }
+        assert item["file_path"].encode() not in store.read_bytes()
+        from contextlib import closing
+        import sqlite3
+
+        with closing(sqlite3.connect(store)) as book, book:
+            book.execute("UPDATE job_memory SET snapshot_id='obsolete'")
+        assert fresh()["recall_jobs"].invoke({})["data"]["jobs"][0]["last_page"] is None
         gif_path = Path(item["file_path"])
         assert gif_path.exists()
         assert item["integrity"] == "verified"
@@ -410,7 +440,10 @@ def test_three_tools_drive_real_media_chain(tmp_path, monkeypatch):
         from PIL import Image
 
         with Image.open(gif_path) as img:
-            img.seek(0)
+            assert gif_path.suffix == ".webp" and img.format == "WEBP"
+            assert img.n_frames >= 2
+            img.seek(img.n_frames - 1)
+            img.load()
             assert img.size[0] > 0
 
         # Durable metadata: delete source, export and work dirs.
@@ -453,5 +486,36 @@ def test_legitimate_zero_clip_through_tools(tmp_path, monkeypatch):
             "SELECT COUNT(*) FROM task_result_snapshots"
         ).fetchone()[0] >= 1  # the committed zero-clip snapshot
         repo.conn.close()
+    finally:
+        harness.close()
+
+
+def test_extract_clip_without_job(tmp_path, monkeypatch):
+    from PIL import Image
+
+    harness = _MediaHarness(tmp_path, monkeypatch, vlm_resp=_VLM_RESP)
+    try:
+        tool = harness._tool_map["extract_clip"]
+        args = dict(scope_id=harness.snapshot.scope_id, video="test.mp4", start_s=2, end_s=4)
+        for options in ({}, {"format": "gif"}, {"format": "webp", "quality": 90}):
+            result = tool.invoke({**args, **options})
+            assert result["status"] == "ok", result
+            item = result["data"]
+            path = Path(item["file_path"])
+            assert path.is_relative_to(harness.export_base)
+            assert path.stat().st_size == item["size_bytes"]
+            with Image.open(path) as image:
+                assert image.format == options.get("format", "webp").upper()
+                assert item["quality"] == (options.get("quality", 80) if image.format == "WEBP" else None)
+                assert image.n_frames == item["frames"] and image.n_frames >= 2
+                duration = 0
+                for frame in range(image.n_frames):
+                    image.seek(frame)
+                    image.load()
+                    duration += image.info["duration"]
+                assert abs(duration - 2000) <= 100
+        assert tool.invoke({**args, "end_s": 12})["error"]["code"] == "INVALID_ARGUMENT"
+        with connect_task_db(harness.db_path) as conn:
+            assert conn.execute("SELECT count(*) FROM task_jobs").fetchone()[0] == 0
     finally:
         harness.close()

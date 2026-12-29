@@ -5,6 +5,7 @@ Importing :mod:`app.agent` never imports LangChain; only calling
 (install with ``uv sync --group agent``).
 """
 
+from app.agent.memory import AgentMemory, PreferenceGrant
 from app.agent.tool_context import ToolContext
 
-__all__ = ["ToolContext"]
+__all__ = ["AgentMemory", "PreferenceGrant", "ToolContext"]
