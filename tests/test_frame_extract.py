@@ -161,6 +161,25 @@ def test_default_runner_is_resolved_at_call_time(tmp_path, monkeypatch):
     assert seen and seen[0][0] == "ffmpeg"
 
 
+def test_mean_brightness_is_exact_at_dark_threshold_and_for_rgb_jpeg(tmp_path):
+    import random
+    from PIL import Image
+    from app.services.frame_extract import mean_brightness
+
+    path = tmp_path / "frame.jpg"
+    for level in (0, 24, 25, 26, 255):
+        Image.new("L", (128, 91), level).save(path)
+        assert mean_brightness(str(path)) == level
+    for seed in range(10):
+        size = (57 + seed, 31)
+        pixels = random.Random(seed).randbytes(3 * size[0] * size[1])
+        Image.frombytes("RGB", size, pixels).save(path, quality=87)
+        with Image.open(path) as original, original.convert("L") as gray:
+            expected = sum(gray.tobytes()) / (size[0] * size[1])
+        assert mean_brightness(str(path)) == expected
+    path.unlink()
+
+
 def test_empty_timestamps_returns_empty_list_without_touching_out_dir(tmp_path):
     missing_dir = tmp_path / "does_not_exist_yet"
     results = extract_frames(

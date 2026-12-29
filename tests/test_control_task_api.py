@@ -63,6 +63,67 @@ class TestCreateTask:
         assert kwargs["json"] == {"directory": "/videos", "limit": 5, "extensions": ".mp4"}
         assert result["job_id"] == "abc123"
 
+    @pytest.mark.parametrize(("mode", "ranking_mode"), [
+        ("timed", "favorite_similarity"),
+        ("lighthouse_union", "base"),
+    ])
+    def test_start_button_submits_selected_modes(self, monkeypatch, mode, ranking_mode):
+        posts = []
+
+        def fake(method, url, **kwargs):
+            if method == "POST":
+                posts.append((url, kwargs["json"]))
+                return FakeResponse(201, {"job_id": "abc123"})
+            return FakeResponse(200, [])
+
+        monkeypatch.setattr(httpx, "request", fake)
+
+        with gr.Blocks() as demo:
+            components = build_control_tab(GifAgentApiClient("http://test"))
+
+        selection = components["sampling_mode"]
+        assert selection.value == "lighthouse_union"
+        assert [value for _, value in selection.choices] == ["timed", "lighthouse_union"]
+        ranking_selection = components["ranking_mode"]
+        assert ranking_selection.value == "base"
+        assert ("基础排序", "base") in ranking_selection.choices
+        assert ("按我的收藏重排", "favorite_similarity") in ranking_selection.choices
+        start = next(
+            fn for fn in demo.fns.values()
+            if (components["start_btn"]._id, "click") in fn.targets
+        )
+        assert start.inputs == [
+            components["dir_input"], components["limit_input"],
+            components["ext_input"], selection, ranking_selection,
+        ]
+        assert start.fn(" /videos ", 5, ".mp4", mode, ranking_mode)[0].startswith("Created job abc123")
+        assert posts == [("http://test/api/tasks/jobs", {
+            "directory": "/videos", "limit": 5, "extensions": ".mp4",
+            "config_json": {"adaptive": {"sampling_mode": mode, "ranking_mode": ranking_mode}},
+        })]
+
+    def test_control_event_log_reports_favorite_ranking_outcome(self, monkeypatch):
+        def fake(method, url, **kwargs):
+            events = [
+                {"kind": "rank_dedup.completed", "payload": {"favorite_ranking": diagnostics}}
+                for diagnostics in (
+                    {"status": "applied", "candidate_count": 4},
+                    {"status": "fallback", "candidate_count": 6, "reason": "model unavailable"},
+                )
+            ]
+            return FakeResponse(200, events if "/events" in url else [])
+
+        monkeypatch.setattr(httpx, "request", fake)
+        with gr.Blocks() as demo:
+            components = build_control_tab(GifAgentApiClient("http://test"))
+        refresh = next(
+            fn for fn in demo.fns.values()
+            if (components["refresh_btn"]._id, "click") in fn.targets
+        )
+        event_log = refresh.fn()[2]
+        assert "已按收藏重排（4 个候选）" in event_log
+        assert "已使用基础排序（6 个候选，model unavailable）" in event_log
+
     def test_returns_409_as_error_with_existing_job_id(self, monkeypatch):
         def fake(method, url, **kw):
             return FakeResponse(
@@ -240,6 +301,8 @@ class TestBuildControlTab:
             "dir_input",
             "limit_input",
             "ext_input",
+            "sampling_mode",
+            "ranking_mode",
             "start_btn",
             "cancel_btn",
             "retry_btn",

@@ -93,8 +93,6 @@ class ExpertEvidence:
             value = getattr(self, field_name)
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{field_name} must be a string or None")
-        if self.prompt_hash is not None and not isinstance(self.prompt_hash, str):
-            raise ValueError("prompt_hash must be a string or None")
         if isinstance(self.latency_ms, bool) or not isinstance(self.latency_ms, int) or self.latency_ms < 0:
             raise ValueError("latency_ms must be a non-negative integer")
         object.__setattr__(self, "status", EvidenceStatus(self.status))

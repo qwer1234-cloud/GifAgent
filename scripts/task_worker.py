@@ -15,8 +15,12 @@ drains all available stages and exits.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import os
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -25,7 +29,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.task_engine import (
-    AdaptivePipelineAdapter,
     CPU_STAGES,
     GPU_STAGES,
     RetryPolicy,
@@ -33,25 +36,10 @@ from app.task_engine import (
     TaskWorker,
     connect_task_db,
 )
-from app.task_engine.models import StageName
-
-
-def _build_adapters() -> dict:
-    """Return an adapter for every known ``StageName``.
-
-    Each adapter wraps a subprocess call to the adaptive pipeline script.
-    """
-    stage_names = (
-        "discover",
-        "sample",
-        "vlm",
-        "refine",
-        "synthesize",
-        "rank_dedup",
-        "gif_clip",
-        "materialize",
-    )
-    return {name: AdaptivePipelineAdapter(name) for name in stage_names}
+from app.task_engine.worker_setup import (
+    build_adapters as _build_adapters,
+    stage_worker_counts as _stage_worker_counts,
+)
 
 
 def main() -> None:
@@ -124,32 +112,25 @@ def main() -> None:
         )
         sys.exit(1)
 
-    conn = connect_task_db(db_path)
-    repo = TaskRepository(conn)
     retry = RetryPolicy(
         max_attempts=args.max_attempts,
         base_delay_seconds=args.base_delay,
         max_delay_seconds=args.max_delay,
     )
 
-    adapters = _build_adapters()
-    worker = TaskWorker(
-        repo, worker_id, adapters, retry,
-        lease_seconds=lease_sec, heartbeat_seconds=hb_sec,
-        db_path=db_path,
-    )
-
-    if args.once:
-        did_work = worker.run_once()
-        sys.exit(0 if did_work else 1)
-
-    gpu_n, cpu_n = _stage_worker_counts()
+    gpu_n, cpu_n = (1, 1) if args.once else _stage_worker_counts()
     if gpu_n == 1 and cpu_n == 1:
-        count = worker.drain()
-        print(f"Processed {count} stages.")
-        sys.exit(0)
+        with closing(connect_task_db(db_path)) as conn:
+            worker = TaskWorker(
+                TaskRepository(conn), worker_id, _build_adapters(), retry,
+                lease_seconds=lease_sec, heartbeat_seconds=hb_sec, db_path=db_path,
+            )
+            if args.once:
+                sys.exit(0 if worker.run_once() else 1)
+            count = worker.drain()
+            print(f"Processed {count} stages.")
+            return
 
-    conn.close()
     total = _drain_class_workers(
         db_path,
         retry=retry,
@@ -163,20 +144,6 @@ def main() -> None:
     sys.exit(0)
 
 
-def _stage_worker_counts() -> tuple[int, int]:
-    from app.config import load_config
-
-    try:
-        cfg = load_config() or {}
-    except Exception:
-        cfg = {}
-    te = cfg.get("task_engine") or {}
-    return (
-        max(1, int(te.get("gpu_stage_workers", 1))),
-        max(1, int(te.get("cpu_stage_workers", 1))),
-    )
-
-
 def _drain_class_workers(
     db_path: str,
     *,
@@ -187,61 +154,72 @@ def _drain_class_workers(
     cpu_n: int,
     worker_id: str,
 ) -> int:
-    """Run one GPU-class pool and several CPU-class pools until globally idle."""
-    import threading
-    import time
-
-    stop = threading.Event()
+    """Drain only after every pool observed idle since the last completed action."""
+    # Finish first-run migrations before independent worker connections race to open.
+    connect_task_db(db_path).close()
+    workers = [
+        (f"{worker_id}-{kind}-{i}", stages)
+        for kind, size, stages in (("gpu", gpu_n, GPU_STAGES), ("cpu", cpu_n, CPU_STAGES))
+        for i in range(size)
+    ]
+    condition = threading.Condition()
+    idle: set[str] = set()
+    stopped = False
+    completed = 0
     last_work = time.monotonic()
-    lock = threading.Lock()
-    counts: list[int] = []
 
     def _loop(wid: str, names: tuple[str, ...]) -> None:
-        nonlocal last_work
-        conn = connect_task_db(db_path)
-        processed = 0
+        nonlocal stopped, completed, last_work
         try:
-            repo = TaskRepository(conn)
-            worker = TaskWorker(
-                repo, wid, _build_adapters(), retry,
-                lease_seconds=lease_sec, heartbeat_seconds=hb_sec,
-                db_path=db_path, stage_names=names,
-            )
-            while not stop.is_set():
-                if worker.run_once():
-                    processed += 1
-                    with lock:
-                        last_work = time.monotonic()
-                else:
-                    time.sleep(0.2)
-        finally:
-            conn.close()
-            counts.append(processed)
+            with closing(connect_task_db(db_path)) as conn:
+                worker = TaskWorker(
+                    TaskRepository(conn), wid, _build_adapters(), retry,
+                    lease_seconds=lease_sec, heartbeat_seconds=hb_sec,
+                    db_path=db_path, stage_names=names,
+                )
+                while True:
+                    with condition:
+                        if stopped:
+                            return
+                        idle.discard(wid)
+                        generation = completed
+                    worked = worker.run_once()
+                    with condition:
+                        if worked:
+                            completed += 1
+                            idle.clear()
+                            last_work = time.monotonic()
+                            condition.notify_all()
+                        elif generation == completed:
+                            idle.add(wid)
+                            # A running stage may enqueue work in another class.
+                            # After the grace period, park until the last worker reports.
+                            quiet = time.monotonic() - last_work >= 2.0
+                            if quiet and len(idle) == len(workers):
+                                stopped = True
+                                condition.notify_all()
+                                return
+                            condition.wait_for(
+                                lambda: stopped or completed != generation,
+                                timeout=None if quiet else 0.2,
+                            )
+        except BaseException:
+            with condition:
+                stopped = True
+                condition.notify_all()
+            raise
 
-    threads = []
-    for index in range(gpu_n):
-        threads.append(threading.Thread(
-            target=_loop,
-            args=(f"{worker_id}-gpu-{index}", GPU_STAGES),
-            daemon=True,
-        ))
-    for index in range(cpu_n):
-        threads.append(threading.Thread(
-            target=_loop,
-            args=(f"{worker_id}-cpu-{index}", CPU_STAGES),
-            daemon=True,
-        ))
-    for thread in threads:
-        thread.start()
-    while any(thread.is_alive() for thread in threads):
-        with lock:
-            idle_for = time.monotonic() - last_work
-        if idle_for >= 2.0:
-            stop.set()
-        time.sleep(0.2)
-    for thread in threads:
-        thread.join(timeout=5.0)
-    return sum(counts)
+    with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+        try:
+            futures = [pool.submit(_loop, wid, names) for wid, names in workers]
+            for future in futures:
+                future.result()
+        finally:
+            # A failed thread launch or interrupt must release already parked workers.
+            with condition:
+                stopped = True
+                condition.notify_all()
+    return completed
 
 
 if __name__ == "__main__":

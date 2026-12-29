@@ -116,7 +116,7 @@ def _first_extension(extensions: str) -> str:
 def _checkpoint_videos(checkpoint: dict[str, Any]) -> dict[str, PlannedVideo]:
     videos: dict[str, PlannedVideo] = {}
     for section in ("completed", "retryable"):
-        entries = checkpoint.get(section) or {}
+        entries = checkpoint.get(section)
         if not isinstance(entries, dict):
             continue
         for stem, info in entries.items():
@@ -170,7 +170,7 @@ def plan_legacy_import(
     job_index: dict[str, int] = {}
     claimed: list[list[PlannedVideo]] = []
 
-    raw_jobs = queue.get("jobs") or []
+    raw_jobs = queue.get("jobs")
     if not isinstance(raw_jobs, list):
         raw_jobs = []
     for raw in raw_jobs:
@@ -200,7 +200,7 @@ def plan_legacy_import(
                 claimed[index].append(video)
 
     if not jobs and remaining:
-        last_run = checkpoint.get("last_run") or {}
+        last_run = checkpoint.get("last_run")
         fallback_dir = last_run.get("dir") if isinstance(last_run, dict) else None
         if not fallback_dir:
             fallback_dir = directory

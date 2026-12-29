@@ -5,6 +5,7 @@ import decimal
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -106,6 +107,19 @@ def test_resolve_anchor_us():
     anchor_us, source = resolve_anchor_us(clip_without_anchor, 2_000_000, 6_000_000)
     assert anchor_us == 4_000_000
     assert source == "window_midpoint"
+
+
+def test_source_hash_changes_after_equal_size_and_mtime_replacement(tmp_path):
+    video = tmp_path / "a.mp4"
+    video.write_bytes(b"first")
+    original = video.stat()
+    assert compute_source_sha256(video) == hashlib.sha256(b"first").hexdigest()
+    incoming = tmp_path / "b.mp4"
+    incoming.write_bytes(b"other")
+    os.utime(incoming, ns=(original.st_atime_ns, original.st_mtime_ns))
+    incoming.replace(video)
+    assert video.stat().st_mtime_ns == original.st_mtime_ns
+    assert compute_source_sha256(video) == hashlib.sha256(b"other").hexdigest()
 
 
 def test_compute_source_sha256(tmp_path: Path):

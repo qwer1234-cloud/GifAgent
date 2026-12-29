@@ -647,6 +647,25 @@ class TestTaskWorkerRunOnce:
         expected = base_dir / "discover" / stage.stage_id
         assert ctx.work_dir == expected
 
+    def test_context_carries_source_root_without_rewriting_frozen_job_config(self, tmp_path):
+        repo, conn = make_repo(tmp_path)
+        frozen = json.dumps({"task_work_dir": str(tmp_path / "work")})
+        root = str(tmp_path / "Videos")
+        job = repo.create_job(CreateJob(directory=root, config_json=frozen))
+        stored_config = conn.execute(
+            "SELECT config_json FROM task_jobs WHERE job_id=?", (job.job_id,),
+        ).fetchone()[0]
+        video = repo.add_video(job.job_id, str(Path(root) / "nested" / "clip.mp4"), "fp")
+        repo.ensure_stage(video.video_id, "discover", "input-a")
+        adapter = MockAdapter()
+        worker = TaskWorker(repo, "worker-1", {"discover": adapter})
+        worker.run_once(now=T0)
+
+        assert adapter.called_with[0].config["_export_source_root"] == root
+        assert conn.execute(
+            "SELECT config_json FROM task_jobs WHERE job_id=?", (job.job_id,),
+        ).fetchone()[0] == stored_config
+
     def test_default_relative_work_dir_when_task_work_dir_omitted(
         self, tmp_path: Path,
     ):

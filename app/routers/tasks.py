@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from app.config import load_config
 from app.task_engine.execution_models import (
     ERROR_DATABASE_BUSY,
+    ERROR_INVALID_ARGUMENT,
     ExecutionError,
     LegacySubmissionRequest,
 )
@@ -184,16 +185,19 @@ def create_job(
         raise HTTPException(
             status_code=409,
             detail={
-                "detail": "active job exists for directory",
+                "detail": ("job needs attention for overlapping videos"
+                           if exc.existing_job_status == "needs_attention"
+                           else "active job exists for directory"),
                 "existing_job_id": exc.existing_job_id,
+                "existing_job_status": exc.existing_job_status,
             },
         )
     except ExecutionError as exc:
+        if exc.code == ERROR_INVALID_ARGUMENT:
+            raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
         if exc.code == ERROR_DATABASE_BUSY:
             raise HTTPException(status_code=503, detail=exc.to_dict())
         raise HTTPException(status_code=500, detail=exc.to_dict())
-    except HTTPException:
-        raise
     except sqlite3.Error:
         raise HTTPException(
             status_code=500, detail="Internal database error"
@@ -267,8 +271,6 @@ def get_job(
             "SELECT * FROM task_videos WHERE job_id=? ORDER BY created_at ASC",
             (job_id,),
         ).fetchall()
-    except HTTPException:
-        raise
     except sqlite3.Error:
         raise HTTPException(
             status_code=500, detail="Internal database error"
@@ -284,11 +286,12 @@ def get_job(
 def list_events(
     after_id: int = 0,
     limit: int = Query(default=200, ge=1, le=1000),
+    latest: bool = False,
     repo: TaskRepository = Depends(get_task_repo),
 ):
     """Return task events with stable integer-ID-based paging."""
     try:
-        events = repo.list_events(after_id=after_id, limit=limit)
+        events = repo.list_events(after_id=after_id, limit=limit, latest=latest)
     except sqlite3.Error:
         raise HTTPException(
             status_code=500, detail="Internal database error"

@@ -14,8 +14,12 @@ import json
 from typing import Any
 
 from app.quality_moe.config import freeze_quality_runtime_config
+from app.task_engine.execution_models import (
+    ERROR_INVALID_ARGUMENT,
+    ExecutionError,
+    PreparedJob,
+)
 from app.task_engine.models import CreateJob
-from app.task_engine.execution_models import PreparedJob
 
 
 def build_business_config(
@@ -33,7 +37,12 @@ def build_business_config(
     non-underscore top-level keys except ``config_hash`` itself, so
     ``task_work_dir``/``export_base_dir`` participate).
     """
-    from app.quality_lab.config_builder import (
+    from app.pipeline.config import (
+        DEFAULT_SAMPLING_MODE,
+        normalize_ranking_mode,
+        normalize_sampling_mode,
+    )
+    from app.task_engine.business_config import (
         compute_business_config_hash,
         deep_merge,
         normalize_task_config,
@@ -45,7 +54,15 @@ def build_business_config(
     merged["_task"] = {"limit": limit, "extensions": extensions}
 
     normalized = normalize_task_config(merged)
-    _, action_config_hash = freeze_action_config(normalized.get("adaptive", {}))
+    adaptive = normalized.setdefault("adaptive", {})
+    if not isinstance(adaptive, dict):
+        raise ExecutionError(ERROR_INVALID_ARGUMENT, "adaptive must be an object")
+    try:
+        adaptive["sampling_mode"] = normalize_sampling_mode(adaptive.get("sampling_mode", DEFAULT_SAMPLING_MODE))
+        adaptive["ranking_mode"] = normalize_ranking_mode(adaptive.get("ranking_mode"))
+    except ValueError as exc:
+        raise ExecutionError(ERROR_INVALID_ARGUMENT, str(exc)) from exc
+    _, action_config_hash = freeze_action_config(adaptive)
     normalized["action_config_hash"] = action_config_hash
     # Recompute the business hash from the FINAL merged config; never
     # trust a config_hash carried in the overrides.
@@ -67,7 +84,7 @@ def prepare_job(command: CreateJob) -> PreparedJob:
     frozen_config_json = json.dumps(
         frozen, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
-    config_hash = str(frozen.get("config_hash", "") or "")
+    config_hash = str(frozen.get("config_hash") or "")
     frozen_command = CreateJob(
         directory=command.directory,
         config_json=frozen_config_json,

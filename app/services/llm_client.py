@@ -23,31 +23,36 @@ class LLMSettings:
     anthropic_version: str
 
 
-def get_llm_settings() -> LLMSettings:
-    provider = str(get("llm.provider", "ollama") or "ollama").lower()
-    model = str(get("llm.model") or "")
-    timeout_s = float(get("llm.timeout_s", 120))
-    max_tokens = int(get("llm.max_tokens", 2048))
-    temperature = float(get("llm.temperature", 0.3))
-    anthropic_version = str(get("llm.anthropic_version", "2023-06-01"))
+def get_llm_settings(section: dict[str, Any] | None = None) -> LLMSettings:
+    """An explicit settings snapshot leaves the running task's configuration intact."""
+    if section is None:
+        current = get("llm", {})
+        section = current if isinstance(current, dict) else {}
+    values = {key: value for key, value in section.items() if value is not None}
+    provider = str(values.get("provider", "ollama") or "ollama").lower()
+    model = str(values.get("model") or "")
+    timeout_s = float(values.get("timeout_s", 120))
+    max_tokens = int(values.get("max_tokens", 2048))
+    temperature = float(values.get("temperature", 0.3))
+    anthropic_version = str(values.get("anthropic_version", "2023-06-01"))
 
     if provider in {"anthropic", "anthropic_compatible"}:
         base_url = (
-            str(get("llm.base_url", "") or "")
+            str(values.get("base_url", "") or "")
             or os.environ.get("ANTHROPIC_BASE_URL", "")
             or "https://api.anthropic.com"
         )
-        api_key_env = str(get("llm.api_key_env", "ANTHROPIC_API_KEY"))
+        api_key_env = str(values.get("api_key_env", "ANTHROPIC_API_KEY"))
     elif provider in {"openai", "openai_compatible"}:
         base_url = (
-            str(get("llm.base_url", "") or "")
+            str(values.get("base_url", "") or "")
             or os.environ.get("OPENAI_BASE_URL", "")
             or "https://api.openai.com/v1"
         )
-        api_key_env = str(get("llm.api_key_env", "OPENAI_API_KEY"))
+        api_key_env = str(values.get("api_key_env", "OPENAI_API_KEY"))
     else:
-        base_url = str(get("llm.base_url", "http://127.0.0.1:11434"))
-        api_key_env = str(get("llm.api_key_env", ""))
+        base_url = str(values.get("base_url", "http://127.0.0.1:11434"))
+        api_key_env = str(values.get("api_key_env", ""))
 
     return LLMSettings(
         provider=provider,
@@ -113,8 +118,10 @@ def generate_llm_text(
     temperature: Optional[float] = None,
     timeout: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    settings: LLMSettings | None = None,
 ) -> str:
-    settings = get_llm_settings()
+    if settings is None:
+        settings = get_llm_settings()
     if not settings.model:
         raise RuntimeError("llm.model is not configured")
 

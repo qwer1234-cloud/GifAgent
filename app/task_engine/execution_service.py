@@ -25,6 +25,7 @@ from app.task_engine.execution_models import (
     ERROR_STORAGE_INTEGRITY_ERROR,
     AccessContext,
     ExecutionError,
+    JobReference,
     JobStatusView,
     LegacySubmissionRequest,
     PreparedSubmission,
@@ -36,6 +37,7 @@ from app.task_engine.execution_models import (
 )
 from app.task_engine.execution_scopes import load_scope
 from app.task_engine.fingerprints import canonical_hash, canonical_json
+from app.task_engine.fingerprints import config_hash_from_json as _config_hash
 from app.task_engine.models import CreateJob, JobRecord
 from app.task_engine.repository import (
     ActiveJobConflictError,
@@ -53,6 +55,13 @@ class TaskExecutionService:
 
     def __init__(self, repo: TaskRepository) -> None:
         self._repo = repo
+
+    def authorized_scope(
+        self, scope_id: str, access: AccessContext, revision: int | None = None
+    ) -> ScopeSnapshot:
+        if scope_id not in access.allowed_scope_ids:
+            raise ExecutionError(ERROR_SCOPE_DENIED, "scope is not authorized for this namespace")
+        return load_scope(self._repo, access.namespace, scope_id, revision)
 
     # ------------------------------------------------------------------
     # Legacy HTTP API submission (no idempotency context).
@@ -121,18 +130,7 @@ class TaskExecutionService:
         if existing is not None:
             return self._replay(request, context, existing)
 
-        if scope_id not in access.allowed_scope_ids:
-            raise ExecutionError(
-                ERROR_SCOPE_DENIED,
-                "scope is not authorized for this namespace",
-            )
-
-        scope = load_scope(
-            self._repo,
-            access.namespace,
-            scope_id,
-            context.scope_revision,
-        )
+        scope = self.authorized_scope(scope_id, access, context.scope_revision)
 
         params = self._expand_params(scope, request)
         request_digest = self._request_digest(
@@ -202,7 +200,7 @@ class TaskExecutionService:
         detail_limit: int = 20,
         detail_offset: int = 0,
     ) -> JobStatusView:
-        self._authorize_job(job_id, access)
+        self.authorized_job(job_id, access)
         from app.task_engine.result_reader import build_status_view
 
         return build_status_view(
@@ -220,13 +218,13 @@ class TaskExecutionService:
         limit: int = 20,
         offset: int = 0,
     ) -> ResultPage:
-        self._authorize_job(job_id, access)
+        self.authorized_job(job_id, access)
         from app.task_engine.result_reader import JobResultReader
 
         reader = JobResultReader(self._repo)
         return reader.read(job_id, limit=limit, offset=offset)
 
-    def _authorize_job(self, job_id: str, access: AccessContext) -> None:
+    def authorized_job(self, job_id: str, access: AccessContext) -> JobReference:
         """Authorization precedes any lookup.
 
         Unknown jobs, other namespaces, jobs without a tool submission
@@ -239,8 +237,10 @@ class TaskExecutionService:
                 ERROR_JOB_NOT_FOUND, "job not found",
             )
         row = self._repo.conn.execute(
-            "SELECT namespace, scope_id FROM task_submission_requests "
-            "WHERE job_id=?",
+            """SELECT r.namespace, r.scope_id, r.scope_revision, r.operation_id,
+                      j.status, j.updated_at
+               FROM task_submission_requests r JOIN task_jobs j ON j.job_id=r.job_id
+               WHERE r.job_id=?""",
             (job_id,),
         ).fetchone()
         if row is None:
@@ -250,17 +250,14 @@ class TaskExecutionService:
             or row["scope_id"] not in access.allowed_scope_ids
         ):
             raise ExecutionError(ERROR_JOB_NOT_FOUND, "job not found")
+        return JobReference(job_id, row["operation_id"], row["scope_id"], row["scope_revision"],
+                            row["status"], row["updated_at"])
 
     def get_job_operation_id(
         self, job_id: str, access: AccessContext
     ) -> str | None:
         """Return the persisted logical operation id for an authorized job."""
-        self._authorize_job(job_id, access)
-        row = self._repo.conn.execute(
-            "SELECT operation_id FROM task_submission_requests WHERE job_id=?",
-            (job_id,),
-        ).fetchone()
-        return row["operation_id"] if row is not None else None
+        return self.authorized_job(job_id, access).operation_id
 
     # ------------------------------------------------------------------
     # Internals
@@ -269,12 +266,13 @@ class TaskExecutionService:
     def _find_request_row(
         self, namespace: str, request_key: str
     ) -> sqlite3.Row | None:
-        return self._repo.conn.execute(
+        row: sqlite3.Row | None = self._repo.conn.execute(
             "SELECT job_id, operation_id, request_digest, scope_id, "
             "scope_revision, normalized_request_json "
             "FROM task_submission_requests WHERE namespace=? AND request_key=?",
             (namespace, request_key),
         ).fetchone()
+        return row
 
     def _replay(
         self,
@@ -441,14 +439,6 @@ def _selected_count(normalized_request_json: str) -> int:
         return len(payload.get("selected_video_paths") or [])
     except (json.JSONDecodeError, TypeError):
         return 0
-
-
-def _config_hash(config_json: str | None) -> str:
-    try:
-        config = json.loads(config_json) if config_json else {}
-        return str(config.get("config_hash", "") or "")
-    except json.JSONDecodeError:
-        return ""
 
 
 def _validate_namespace(namespace: str) -> None:

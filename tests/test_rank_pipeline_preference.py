@@ -116,12 +116,47 @@ def test_rank_pipeline_skips_preference_when_caption_is_empty(monkeypatch):
     assert any("kitchen" in text for text in seen)
 
 
-def test_rank_pipeline_clips_falls_back_when_library_is_unavailable(monkeypatch):
+def test_rank_pipeline_clips_falls_back_when_library_is_unavailable(monkeypatch, capsys):
     def fail_connect():
-        raise RuntimeError("library unavailable")
+        raise RuntimeError("private database path")
 
     monkeypatch.setattr(pipeline_ranking, "get_connection", fail_connect)
     ranked = adaptive._rank_pipeline_clips(
         _clips(), _adult_cfg(preference_memory_enabled=True)
     )
     assert [clip["id"] for clip in ranked] == ["base", "favored"]
+    assert "private database path" not in capsys.readouterr().out
+
+
+def test_dedup_embedding_failures_are_aggregated_and_keep_alignment(monkeypatch, capsys):
+    def embed(text):
+        if text == "kitchen":
+            return [1.0, 0.0]
+        raise TimeoutError("private service error")
+
+    monkeypatch.setattr(pipeline_ranking, "compute_text_embedding", embed)
+    clips = [*_clips(), {}, {"caption": "private input"}]
+    assert pipeline_ranking._compute_clip_embeddings(clips) == [[1.0, 0.0], None, None, None]
+    output = capsys.readouterr().out
+    assert output.count("attempted=3, failed=2, skipped_empty=1") == 1
+    assert "private" not in output and "favored scene" not in output
+
+
+def test_preference_embedding_failures_keep_base_scores_and_report_counts(monkeypatch, capsys):
+    def fail_embed(_text):
+        raise TimeoutError("private service error")
+
+    monkeypatch.setattr(pipeline_ranking, "get_connection", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr("app.services.reranker.PreferenceReranker", lambda _conn: object())
+    monkeypatch.setattr(pipeline_ranking, "compute_text_embedding", fail_embed)
+    clips = [*_clips(), {"id": "blank", "gif_worthiness": 0.1}]
+    expected = [
+        pipeline_ranking._clip_base_export_payload(clip, _adult_cfg())["final_score"]
+        for clip in clips
+    ]
+    ranked = pipeline_ranking._rank_pipeline_clips(clips, _adult_cfg(preference_memory_enabled=True))
+    assert [clip["final_score"] for clip in ranked] == expected
+    assert all("scoring_input_committed" not in clip for clip in ranked)
+    output = capsys.readouterr().out
+    assert output.count("attempted=2, failed=2, skipped_empty=1") == 1
+    assert "private" not in output and "favored scene" not in output

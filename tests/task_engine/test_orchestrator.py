@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from app.task_engine.models import CreateJob
+from app.task_engine.artifacts import make_artifact_id
+from app.task_engine.fingerprints import sha256_file
+from app.task_engine.models import ArtifactRef, CreateJob
 from app.task_engine.orchestrator import (
     advance_job,
     discover_videos,
@@ -210,6 +213,120 @@ def test_cancel_marks_job_cancelled(repo: TaskRepository, video_dir: Path):
     assert job_row["status"] == "cancelled"
 
 
+@pytest.mark.parametrize("order", [("retry", "cancel"), ("cancel", "retry")])
+def test_cancel_supersedes_queued_retry_across_restart(tmp_path, monkeypatch, order):
+    from app.task_engine import orchestrator
+    from app.task_engine.worker import TaskWorker
+
+    syncs = []
+    monkeypatch.setattr(orchestrator, "request_background_sync", lambda: syncs.append(1))
+    path = tmp_path / "commands.db"
+    with closing(connect_task_db(path)) as conn, closing(connect_task_db(path)) as other:
+        repo = TaskRepository(conn)
+        job_id = repo.create_job(CreateJob(directory=str(tmp_path), config_json="{}")).job_id
+        video = repo.add_video(job_id, str(tmp_path / "video.mp4"), "fp")
+        repo.ensure_stage(video.video_id, "gif_clip", "clip", "A")
+        repo.complete_stage(repo.claim_stage("encode", _utcnow()).stage_id, "encode", "ok")
+        repo.ensure_stage(video.video_id, "materialize", "from:gif_clip")
+        conn.execute("UPDATE task_jobs SET status='running'")
+        conn.commit()
+        TaskRepository(other).append_command(job_id, order[0], {})
+        repo.append_command(job_id, order[1], {})
+        # The first worker observes the command but exits after cancelling
+        # the claimed stage. Only the next process will handle the job.
+        assert TaskWorker(repo, "first", {}).run_once()
+
+    with closing(connect_task_db(path)) as conn:
+        repo = TaskRepository(conn)
+        worker = TaskWorker(repo, "restarted", {})
+        assert worker.run_once()
+        assert not worker.run_once()
+        # An explicit retry after cancellation still has no failed work.
+        repo.append_command(job_id, "retry", {})
+        assert worker.run_once() and not worker.run_once()
+        assert conn.execute("SELECT status FROM task_jobs").fetchone()[0] == "cancelled"
+        assert conn.execute("SELECT status FROM task_videos").fetchone()[0] == "cancelled"
+        assert conn.execute("SELECT status FROM task_stages WHERE stage_name='materialize'").fetchone()[0] == "cancelled"
+        assert not conn.execute("SELECT 1 FROM task_commands WHERE status='pending'").fetchone()
+        assert not conn.execute("SELECT 1 FROM task_result_snapshots").fetchone()
+        assert not conn.execute("SELECT 1 FROM task_events WHERE kind='job.succeeded'").fetchone()
+        assert not syncs
+
+
+def test_late_materialize_cannot_be_created_or_claimed_after_cancel(repo, tmp_path):
+    job_id = repo.create_job(CreateJob(directory=str(tmp_path), config_json="{}")).job_id
+    video = repo.add_video(job_id, str(tmp_path / "video.mp4"), "fp")
+    stage = repo.ensure_stage(video.video_id, "gif_clip", "clip", "A")
+    repo.claim_stage("encode", _utcnow())
+    repo.complete_stage(stage.stage_id, "encode", "done")
+    repo.conn.execute("UPDATE task_jobs SET status='running'")
+    repo.conn.commit()
+    with closing(connect_task_db(tmp_path / "task.db")) as other:
+        peer = TaskRepository(other)
+        observed = []
+
+        def interleave(statement):
+            if not observed and "SELECT stage_id FROM task_stages WHERE video_id=" in statement:
+                peer.append_command(job_id, "cancel", {})
+                observed.append(advance_job(peer, job_id))
+
+        repo.conn.set_trace_callback(interleave)
+        try:
+            assert advance_job(repo, job_id) == "cancelled"
+        finally:
+            repo.conn.set_trace_callback(None)
+        assert observed == ["cancelled"]
+    assert not repo.conn.execute("SELECT 1 FROM task_stages WHERE stage_name='materialize'").fetchone()
+    # A previous worker could already have left this pending row behind.
+    repo.ensure_stage(video.video_id, "materialize", "from:gif_clip")
+    assert repo.claim_stage("late", _utcnow()) is None
+
+
+def test_retry_after_cancel_can_repair_failure_but_keeps_cancelled_video(repo, video_dir):
+    from app.task_engine.models import StageError
+
+    job_id = repo.create_job(CreateJob(directory=str(video_dir), config_json="{}")).job_id
+    initialize_job(repo, job_id)
+    first = repo.claim_stage("worker", _utcnow())
+    repo.fail_stage(first.stage_id, "worker", StageError("test", "failure", transient=False))
+    assert advance_job(repo, job_id) == "running"
+    stale = repo.append_command(job_id, "retry", {})
+    repo.append_command(job_id, "cancel", {})
+    assert advance_job(repo, job_id) == "cancelled"
+    # A worker holding a stale command ID cannot reapply the superseded retry.
+    from app.task_engine.orchestrator import _retry_job
+    _retry_job(repo, job_id, stale)
+    assert repo.claim_stage("late", _utcnow()) is None
+    repo.append_command(job_id, "retry", {})
+    assert advance_job(repo, job_id) == "running"
+    for _ in _STAGE_ORDER:
+        stage = repo.claim_stage("test-worker", _utcnow())
+        if stage is None:
+            break
+        assert stage.video_id == first.video_id
+        _finish_stage(repo, stage, job_id, video_dir)
+        advance_job(repo, job_id)
+    assert sorted(r[0] for r in repo.conn.execute("SELECT status FROM task_videos")) == [
+        "cancelled", "cancelled", "succeeded",
+    ]
+    assert advance_job(repo, job_id) == "cancelled"
+
+
+def test_cancel_before_empty_directory_initialization_never_schedules_sync(repo, tmp_path, monkeypatch):
+    from app.task_engine import orchestrator
+    from app.task_engine.worker import TaskWorker
+
+    syncs = []
+    monkeypatch.setattr(orchestrator, "request_background_sync", lambda: syncs.append(1))
+    job_id = repo.create_job(CreateJob(directory=str(tmp_path), config_json="{}")).job_id
+    repo.append_command(job_id, "retry", {})
+    repo.append_command(job_id, "cancel", {})
+    worker = TaskWorker(repo, "empty", {})
+    assert worker.run_once() and not worker.run_once()
+    assert advance_job(repo, job_id) == "cancelled"
+    assert not syncs
+
+
 def test_retry_resets_failed_stages(repo: TaskRepository, video_dir: Path):
     from app.task_engine.models import StageError
     job = repo.create_job(CreateJob(directory=str(video_dir), config_json="{}"))
@@ -256,6 +373,23 @@ def test_job_runs_after_first_completion(repo: TaskRepository, video_dir: Path):
     assert next_stage is not None
 
 
+def _finish_stage(repo, stage, job_id, root):
+    """Simulate a successful pipeline, including evidence of a zero-clip ranking."""
+    if stage.stage_name != "rank_dedup":
+        repo.complete_stage(stage.stage_id, "test-worker", f"done-{stage.stage_name}")
+        return
+    path = root / f"{stage.video_id}.json"
+    path.write_text('{"stage":"rank_dedup","schema_version":1,"clip_count":0,"clips":[]}')
+    kind = "rank_dedup_manifest"
+    ref = ArtifactRef(
+        make_artifact_id(stage_id=stage.stage_id, artifact_kind=kind, clip_id=None,
+                         normalized_path=str(path)),
+        job_id, stage.video_id, stage.stage_name, None, str(path), sha256_file(path),
+        path.stat().st_size, "{}", stage.stage_id, kind,
+    )
+    repo.complete_stage_with_artifacts(stage.stage_id, "test-worker", "done-rank_dedup", (ref,))
+
+
 def test_job_reaches_terminal_when_last_stage_completes(repo: TaskRepository, video_dir: Path):
     """Regression: when a video's final stage completes, the job must reach a
     terminal state instead of staying ``running`` forever.
@@ -272,13 +406,16 @@ def test_job_reaches_terminal_when_last_stage_completes(repo: TaskRepository, vi
         s = repo.claim_stage("test-worker", _utcnow())
         if s is None:
             break
-        repo.complete_stage(s.stage_id, "test-worker", f"done-{s.stage_name}")
+        _finish_stage(repo, s, job.job_id, video_dir)
         advance_job(repo, job.job_id)
 
     job_row = repo.conn.execute(
         "SELECT status FROM task_jobs WHERE job_id=?", (job.job_id,)
     ).fetchone()
     assert job_row["status"] == "succeeded"
+    assert repo.conn.execute(
+        "SELECT COUNT(*) FROM task_stages WHERE stage_name='materialize' AND status='succeeded'"
+    ).fetchone()[0] == 3
 
     # Every video should be succeeded too.
     pending = repo.conn.execute(
@@ -307,7 +444,7 @@ def test_job_terminal_with_one_failed_video(repo: TaskRepository, video_dir: Pat
         s = repo.claim_stage("test-worker", _utcnow())
         if s is None:
             break
-        repo.complete_stage(s.stage_id, "test-worker", f"done-{s.stage_name}")
+        _finish_stage(repo, s, job.job_id, video_dir)
         advance_job(repo, job.job_id)
 
     job_row = repo.conn.execute(

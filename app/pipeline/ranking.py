@@ -4,10 +4,48 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+from dataclasses import dataclass
 
 from app.db import get_connection
 from app.services.embedding import compute_text_embedding
 from app.services.export_ranking import make_adult_moe_scorer, rank_clips_for_export
+
+
+FAVORITE_RANK_SCORE_FIELDS = (
+    "favorite_rank_similarity",
+    "favorite_rank_base_percentile",
+    "favorite_rank_similarity_percentile",
+    "favorite_rank_score",
+)
+
+
+@dataclass
+class _EmbeddingStats:
+    """Count fallbacks per ranking pass without logging prompts or exceptions."""
+
+    attempted: int = 0
+    failed: int = 0
+    skipped_empty: int = 0
+
+    def compute(self, text: str) -> list[float] | None:
+        if not text:
+            self.skipped_empty += 1
+            return None
+        self.attempted += 1
+        try:
+            vector = compute_text_embedding(text)
+        except Exception:
+            vector = None
+        if not vector:
+            self.failed += 1
+            return None
+        return vector
+
+    def summary(self) -> str:
+        return (
+            f"embeddings attempted={self.attempted}, failed={self.failed}, "
+            f"skipped_empty={self.skipped_empty}"
+        )
 
 
 def _quality_ranking_weights(adaptive: dict) -> dict[str, float]:
@@ -46,7 +84,7 @@ def _curve_video_context(reranker_conn, cfg: dict) -> dict | None:
     """
     if not cfg.get("curve_preference_enabled"):
         return None
-    mode = str(cfg.get("curve_preference_mode", "off") or "off").strip().lower()
+    mode = str(cfg.get("curve_preference_mode") or "off").strip().lower()
     if mode not in ("shadow", "active"):
         return None
 
@@ -90,7 +128,7 @@ def _curve_probability_from_clip(curve_ctx: dict, clip: dict) -> float | None:
     if model is None or not features:
         return None
     feature_domain = str(
-        clip.get("source_feature_version", "curve-source-v1") or "curve-source-v1"
+        clip.get("source_feature_version") or "curve-source-v1"
     )
     if model.feature_version != feature_domain:
         return None
@@ -112,38 +150,29 @@ def _rank_clips_with_preference(clips: list[dict], cfg: dict) -> list[dict] | No
     from app.services.reranker import (
         PreferenceReranker,
         clip_scenario_keys,
-        preference_embedding_text,
         score_preference_export_candidate,
     )
 
     try:
         reranker_conn = get_connection()
-    except Exception as exc:
-        print(f"  Preference Memory: skipped ({exc})")
+    except Exception:
+        print("  Preference Memory: skipped (library unavailable)")
         return None
 
     reranker = PreferenceReranker(reranker_conn)
     base_weight = float(cfg.get("base_score_weight", 0.50))
     preference_weight = float(cfg.get("preference_score_weight", 0.50))
-    skipped_empty_caption = 0
+    embeddings = _EmbeddingStats()
     curve_ctx = _curve_video_context(reranker_conn, cfg)
 
     def score_clip(clip):
-        nonlocal skipped_empty_caption
         base_payload = _clip_base_export_payload(clip, cfg) or {}
         base_score = base_payload.get("final_score")
         if base_score is None:
             base_score = clip.get("gif_worthiness") or 0.0
         text = _clip_preference_embedding_text(clip)
-        if not text:
-            skipped_empty_caption += 1
-        vector = None
-        if text:
-            try:
-                vector = compute_text_embedding(text)
-            except Exception:
-                vector = None
-        if not vector:
+        vector = embeddings.compute(text)
+        if vector is None:
             return base_payload or None
         scenario = clip_scenario_keys(clip)
         result = score_preference_export_candidate(
@@ -202,13 +231,8 @@ def _rank_clips_with_preference(clips: list[dict], cfg: dict) -> list[dict] | No
     finally:
         reranker_conn.close()
     print(
-        "Preference Memory: ranked all candidates with "
-        f"base={base_weight:.2f}, preference={preference_weight:.2f}"
-        + (
-            f", skipped {skipped_empty_caption} empty-caption clips"
-            if skipped_empty_caption
-            else ""
-        )
+        f"Preference Memory: base={base_weight:.2f}, preference={preference_weight:.2f}, "
+        f"{embeddings.summary()}"
         + (
             f", curve mode={curve_ctx['snapshot'].mode}"
             if curve_ctx is not None
@@ -248,13 +272,12 @@ def _assign_candidate_identities(
     """Give every clip a stable identity before the shared quality boundary."""
     from app.services.candidate_capture import assign_candidate_capture_identities
 
-    capture_enabled = bool(cfg.get("candidate_capture_enabled", False)) if cfg else False
-    capture_version = str(cfg.get("candidate_capture_version", "capture-v1")) if cfg else "capture-v1"
+    cfg = cfg or {}
     assign_candidate_capture_identities(
         clips=clips,
         video_path=video_path,
-        capture_enabled=capture_enabled,
-        capture_version=capture_version,
+        capture_enabled=bool(cfg.get("candidate_capture_enabled", False)),
+        capture_version=str(cfg.get("candidate_capture_version", "capture-v1")),
     )
 
 
@@ -268,13 +291,6 @@ def _planned_output_count(
     if int(max_output) > 0:
         output_count = min(output_count, int(max_output))
     return output_count
-
-
-def _clip_caption(clip: dict) -> str:
-    """Return the VLM caption used to gate preference embedding."""
-    best = clip.get("best_frame") if isinstance(clip.get("best_frame"), dict) else {}
-    caption = best.get("caption") or clip.get("caption") or ""
-    return str(caption).strip()
 
 
 def _clip_embedding_text(clip: dict) -> str:
@@ -303,21 +319,15 @@ def _clip_preference_embedding_text(clip: dict) -> str:
 
     best = clip.get("best_frame")
     frame = best if isinstance(best, dict) else {}
-    caption = _clip_caption(clip)
+    caption = str(frame.get("caption") or clip.get("caption") or "").strip()
     emotion = frame.get("emotional_core") or clip.get("emotional_core") or ""
     scene = frame.get("scene_type") or clip.get("scene_type") or ""
     return preference_embedding_text(caption=caption, emotion=emotion, scene_type=scene)
 
 
 def _compute_clip_embeddings(clips: list[dict]) -> list:
-    embeddings = []
-    for clip in clips:
-        text = _clip_embedding_text(clip)
-        if not text:
-            embeddings.append(None)
-            continue
-        try:
-            embeddings.append(compute_text_embedding(text))
-        except Exception:
-            embeddings.append(None)
+    stats = _EmbeddingStats()
+    embeddings = [stats.compute(_clip_embedding_text(clip)) for clip in clips]
+    if stats.failed or stats.skipped_empty:
+        print(f"  Embedding dedup: {stats.summary()}")
     return embeddings

@@ -696,7 +696,7 @@ class TestProductionP14FullE2E:
         )
 
         # Verify formal GIF was published.
-        formal_dir = export_base / "test"
+        formal_dir = export_base / "videos" / "test"
         assert formal_dir.exists(), "Formal export dir not created"
         formal_files = list(formal_dir.iterdir())
         gif_files = [f for f in formal_files if f.suffix == '.gif']
@@ -827,7 +827,7 @@ class TestProductionP14FullE2E:
         )
 
         # Empty formal export dir with a zero-gif result JSON.
-        formal_dir = export_base / "test"
+        formal_dir = export_base / "videos" / "test"
         assert formal_dir.exists()
         result_json = formal_dir / "test_result.json"
         assert result_json.exists()
@@ -1084,7 +1084,7 @@ class TestMaterializePublishConflict:
         )
 
         # Pre-place a HISTORICAL formal GIF (same name, different content).
-        formal_dir = export_base / "test"
+        formal_dir = export_base / "videos" / "test"
         formal_dir.mkdir(parents=True)
         historical_data = b"GIF89a-HISTORICAL-OLD-CONTENT"
         (formal_dir / "test.gif").write_bytes(historical_data)
@@ -1191,7 +1191,7 @@ class TestMaterializePublishConflict:
             (job.job_id, str(video_path), now, now),
         )
 
-        formal_dir = export_base / "test"
+        formal_dir = export_base / "videos" / "test"
         formal_dir.mkdir(parents=True)
 
         new_data = b"GIF89a-NEW-CONTENT-FOR-CLIP"
@@ -1460,10 +1460,10 @@ class TestProductionFanOutAndPublish:
             f"materialize should succeed, got {mat['status'] if mat else None}"
         )
 
-        # Formal export has 2 GIFs (real ffmpeg output published by materialize).
-        formal_dir = export_base / "test"
+        # Formal export has two WebPs from the real FFmpeg encoder.
+        formal_dir = export_base / "videos" / "test"
         assert formal_dir.exists()
-        gifs = [f for f in formal_dir.iterdir() if f.suffix == ".gif"]
+        gifs = [f for f in formal_dir.iterdir() if f.suffix == ".webp"]
         assert len(gifs) == 2, [p.name for p in formal_dir.iterdir()]
         result_json = formal_dir / "test_result.json"
         assert result_json.exists()

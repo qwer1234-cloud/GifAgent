@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 from pathlib import Path
 from types import TracebackType
+
+from app.services.batch_queue import InterProcessFileLock
 
 
 def _process_is_alive(pid: int) -> bool:
@@ -39,6 +43,21 @@ class ExportDirectoryBusyError(RuntimeError):
     """Raised when another process is exporting the same video directory."""
 
 
+def check_export_owner(directory: str | Path, video_path: str | Path) -> None:
+    """Call under the directory lock before any cleanup or publication."""
+    source = Path(video_path)
+    result = Path(directory) / f"{source.stem}_result.json"
+    if not result.is_file():
+        return
+    previous = json.loads(result.read_bytes())
+    # Direct exports record "video", staged exports use "video_path".
+    owner = (previous.get("video_path") or previous.get("video")) if isinstance(previous, dict) else None
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError(f"Cannot determine the previous export source: {result}")
+    if Path(owner).resolve() != source.resolve():
+        raise ValueError(f"Export directory belongs to another source: {directory}")
+
+
 class ExportDirectoryLock:
     """Cross-process lock for one adaptive-video export directory."""
 
@@ -49,6 +68,13 @@ class ExportDirectoryLock:
 
     def acquire(self) -> "ExportDirectoryLock":
         self.root.mkdir(parents=True, exist_ok=True)
+        # O_EXCL creates an empty file before the PID is written. Serialize
+        # this short transition with stale PID inspection, including across
+        # processes. Unrelated exports can still run concurrently.
+        with InterProcessFileLock(Path(tempfile.gettempdir()) / "gifagent-export-acquire.lock"):
+            return self._acquire_pid_file()
+
+    def _acquire_pid_file(self) -> "ExportDirectoryLock":
         payload = f"{os.getpid()}\n"
 
         for attempt in range(2):
@@ -123,7 +149,7 @@ def cleanup_adaptive_export_dir(export_dir: str | Path, *, video_name: str) -> i
         return 0
 
     removed = 0
-    for pattern in ("*.gif", "pal_*.png", f"{video_name}.pbf"):
+    for pattern in ("*.gif", "*.webp", "pal_*.png", f"{video_name}.pbf"):
         for path in root.glob(pattern):
             removed += _unlink_if_file(path)
 

@@ -389,7 +389,7 @@ class ExperimentRunner:
             job_status = job_info.get("status", "unknown")
             item_status = _map_job_to_item_status(job_status)
             item_statuses.add(item_status)
-            metrics = job_info.get("metrics", {}) or {}
+            metrics = job_info.get("metrics") or {}
 
             failures = metrics.get("failures")
             failure_json = json.dumps(failures) if failures else None

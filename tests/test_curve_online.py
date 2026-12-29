@@ -306,6 +306,8 @@ def _draft_model_db(model_version: str = "draft-shadow-1"):
     """A library DB with a published profile and a DRAFT source-domain model."""
     import json as _json
 
+    import numpy as np
+
     from app.services.curve_source_features import CURVE_SOURCE_FEATURE_NAMES
 
     conn = sqlite3.connect(":memory:")
@@ -319,7 +321,7 @@ def _draft_model_db(model_version: str = "draft-shadow-1"):
         "INSERT INTO preference_profiles (profile_version, scope, scenario_key, "
         "like_count, dislike_count, neutral_count, confidence, liked_centroid_blob) "
         "VALUES ('profile_v1', 'global', NULL, 3, 1, 0, 0.9, ?)",
-        (bytes(range(128)),),
+        (np.asarray([0.0, 1.0], dtype=np.float32).tobytes(),),
     )
     from app.services.curve_preference import canonical_json_sha256
 
@@ -402,6 +404,8 @@ def test_draft_shadow_model_reaches_scoring_snapshot(tmp_path):
         },
     )
     assert result["route"] == "SHADOW"
+    # The query is orthogonal to the only liked centroid, so preference is 0.5.
+    assert result["baseline_score"] == pytest.approx(0.5 * 0.60 + 0.5 * 0.50)
     # The curve inputs were accepted (not partial): nominal differs from baseline.
     assert result["nominal_score"] is not None
     assert result["nominal_score"] != result["baseline_score"]

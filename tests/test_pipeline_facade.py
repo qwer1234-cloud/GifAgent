@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import sys
+
+import pytest
 
 FACADE_NAMES = [
     "DEFAULT_MAX_REFINE_FRAMES",
@@ -71,3 +74,19 @@ def test_artifacts_public_names() -> None:
     module = importlib.import_module("app.task_engine.artifacts")
     missing = [name for name in ARTIFACT_NAMES if not hasattr(module, name)]
     assert missing == [], f"app.task_engine.artifacts lost public names: {missing}"
+
+
+@pytest.mark.parametrize("argv", [[], ["--video", " "], ["--task-stage", "discover"]])
+def test_cli_requires_explicit_video_before_any_work(monkeypatch, capsys, argv):
+    from app.pipeline import cli
+
+    def unexpected_run(*args, **kwargs):
+        pytest.fail("Missing input must never start media processing")
+
+    monkeypatch.setattr(sys, "argv", ["test_video_adaptive.py", *argv])
+    monkeypatch.setattr(cli, "run_direct_mode", unexpected_run)
+    monkeypatch.setattr(cli, "run_stage_mode", unexpected_run)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    assert "--video is required" in capsys.readouterr().err

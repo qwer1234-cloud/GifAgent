@@ -691,6 +691,65 @@ class TestZeroClip:
 # ==========================================================================
 
 
+def test_parallel_cli_drains_downstream_work_after_slow_stage(repo, video_dir, tmp_path, monkeypatch):
+    import time
+    from scripts import task_worker
+
+    job = repo.create_job(CreateJob(
+        directory=str(video_dir),
+        config_json=json.dumps({"task_work_dir": str(tmp_path / "task_work")}),
+    ))
+    initialize_job(repo, job.job_id)
+    adapters = _make_all_adapters(clip_count=1)
+    adapters["gif_clip"] = _make_gif_clip_adapter()
+    rank = adapters["rank_dedup"].run
+
+    def slow_rank(context):
+        # Longer than the CLI's idle grace. There is no CPU work until rank finishes.
+        time.sleep(2.5)
+        return rank(context)
+
+    monkeypatch.setattr(adapters["rank_dedup"], "run", slow_rank)
+    monkeypatch.setattr(task_worker, "_build_adapters", lambda: adapters)
+    count = task_worker._drain_class_workers(
+        str(tmp_path / "task.db"), retry=task_worker.RetryPolicy(),
+        lease_sec=60, hb_sec=10, gpu_n=1, cpu_n=2, worker_id="test",
+    )
+    rows = repo.conn.execute("SELECT stage_name, status FROM task_stages").fetchall()
+    assert dict(rows) == dict.fromkeys(STAGE_NAMES, "succeeded")
+    assert count == len(rows) == len(STAGE_NAMES)
+    assert repo.conn.execute("SELECT status FROM task_jobs").fetchone()[0] == "succeeded"
+
+
+def test_worker_classes_and_adapters_cover_every_stage_once():
+    from typing import get_args
+
+    from app.task_engine.worker import CPU_STAGES, GPU_STAGES
+    from app.task_engine.worker_setup import build_adapters
+
+    assert sorted(CPU_STAGES + GPU_STAGES) == sorted(get_args(StageName))
+    assert sorted(STAGE_NAMES) == sorted(get_args(StageName))
+    assert {key: adapter.name for key, adapter in build_adapters().items()} == {
+        name: name for name in STAGE_NAMES
+    }
+
+
+def test_parallel_cli_does_not_report_success_after_worker_crash(tmp_path, monkeypatch):
+    from scripts import task_worker
+
+    def run_once(self):
+        if "gpu" in self._worker_id:
+            raise RuntimeError("unavailable worker")
+        return False
+
+    monkeypatch.setattr(task_worker.TaskWorker, "run_once", run_once)
+    with pytest.raises(RuntimeError, match="unavailable worker"):
+        task_worker._drain_class_workers(
+            str(tmp_path / "task.db"), retry=task_worker.RetryPolicy(),
+            lease_sec=60, hb_sec=10, gpu_n=1, cpu_n=2, worker_id="test",
+        )
+
+
 class TestConcurrentDedup:
     def test_two_workers_no_duplicate_stages(
         self, repo: TaskRepository, video_dir: Path, tmp_path: Path

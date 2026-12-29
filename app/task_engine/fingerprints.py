@@ -14,6 +14,15 @@ def canonical_hash(obj: object) -> str:
     return hashlib.sha256(canonical_json(obj).encode("utf-8")).hexdigest()
 
 
+def config_hash_from_json(config_json: str | None) -> str:
+    """Read the persisted hash for submission and replay, including older jobs."""
+    try:
+        config = json.loads(config_json) if config_json else {}
+        return str(config.get("config_hash") or "")
+    except json.JSONDecodeError:
+        return ""
+
+
 def fingerprint_video(path: str | Path, block_bytes: int = 1_048_576) -> str:
     p = Path(path)
     stat = p.stat()

@@ -10,7 +10,7 @@ from app.pipeline.stage_io import run_stage_mode
 
 def parse_cli_args(args: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Adaptive GIF extraction from video")
-    parser.add_argument("--video", default=None, help="Video file path")
+    parser.add_argument("--video", default=None, help="Required video file path for direct and stage runs")
     parser.add_argument(
         "--export-dir", default=None, help="Export directory for GIFs"
     )
@@ -67,11 +67,12 @@ def parse_cli_args(args: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     args = parse_cli_args()
 
+    if not args.video or not args.video.strip():
+        mode = "stage" if args.task_stage else "direct"
+        print(f"ERROR: --video is required in {mode} mode", file=sys.stderr)
+        sys.exit(1)
+
     if args.task_stage:
-        # Stage mode
-        if not args.video:
-            print("ERROR: --video is required in stage mode", file=sys.stderr)
-            sys.exit(1)
         if not args.task_work_dir or not args.task_result or not args.task_config:
             print(
                 "ERROR: --task-work-dir, --task-result, and --task-config "
@@ -89,9 +90,6 @@ def main() -> None:
             clip_id=args.clip_id,
         )
     else:
-        # Direct mode (original behavior)
-        if not args.video:
-            args.video = "C:/Users/sunhao/Desktop/ToWatch/JUR-639.mp4"
         run_direct_mode(
             args.video,
             args.export_dir,

@@ -118,6 +118,25 @@ def test_direct_pipeline_does_not_run_per_clip_llm(tmp_path, monkeypatch):
     assert calls == []
 
 
+def test_synthesis_submits_each_clip_including_empty_and_duplicate_inputs_in_order(monkeypatch):
+    prompts = []
+
+    def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        return json.dumps({"summary": str(len(prompts)), "tags": [str(len(prompts))]})
+
+    monkeypatch.setattr("app.services.llm_client.generate_llm_text", generate)
+    clips = [
+        {"caption": caption, "emotional_core": tone, "summary": "", "tags": []}
+        for caption, tone in [("hello", "joy"), ("", "?"), ("hello", "joy"), ("hello", "awe")]
+    ]
+    synthesize_stage._synthesize_clips_with_llm(clips, {})
+    assert [clip["summary"] for clip in clips] == ["1", "2", "3", "4"]
+    assert [clip["tags"] for clip in clips] == [["1"], ["2"], ["3"], ["4"]]
+    assert prompts[0] == prompts[2]
+    assert "Caption: . Emotional tone: ?." in prompts[1]
+
+
 def test_release_vlm_skips_when_unmanaged(monkeypatch):
     calls: list[tuple] = []
     monkeypatch.setattr(

@@ -3,7 +3,7 @@
 Batch adaptive GIF extraction — process all videos in a directory with checkpoint resume.
 
 Usage:
-  uv run python scripts/test_video_batch.py --dir "C:/Users/sunhao/Desktop/ToWatch/CumForKate"
+  uv run python scripts/test_video_batch.py --dir "D:/Videos/Batch-01"
   uv run python scripts/test_video_batch.py --dir <path> --limit 5
   uv run python scripts/test_video_batch.py --dir <path> --dry-run   # list videos only
 """
@@ -290,9 +290,7 @@ def run_single_directory(video_dir: str, limit: int, extensions: str, force: boo
         print("All videos already processed. Use --force to re-run.")
         return 1 if prescan_failed else 0
 
-    # Derive input folder name so outputs are grouped: adaptive_test/{folder}/{video}/
-    input_folder = os.path.basename(os.path.normpath(video_dir))
-    base_export_dir = os.path.join("data/exports/adaptive_test", input_folder) if input_folder else "data/exports/adaptive_test"
+    from app.services.export_paths import video_export_directory
 
     # ── Process ──────────────────────────────────────────────────────────
     total_start = time.time()
@@ -316,7 +314,11 @@ def run_single_directory(video_dir: str, limit: int, extensions: str, force: boo
         else:
             adaptive_script = "scripts/test_video_adaptive.py"
             cmd = [sys.executable, "-u", adaptive_script, "--video", video]
-        cmd.extend(["--export-dir", base_export_dir])
+        # The single-video exporter appends the stem itself.
+        target_dir = video_export_directory(
+            video, "data/exports/adaptive_test", source_root=video_dir,
+        )
+        cmd.extend(["--export-dir", str(target_dir.parent)])
         try:
             result = subprocess.run(cmd, cwd=".", timeout=14400)
 

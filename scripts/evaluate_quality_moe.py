@@ -189,7 +189,7 @@ def _load_and_freeze_config(
         vlm = snapshot.get("vlm", {})
         if not isinstance(vlm, dict):
             raise ValueError("vlm config must be a mapping")
-        configured = str(vlm.get("base_url", "auto") or "auto").strip()
+        configured = str(vlm.get("base_url") or "auto").strip()
     if configured.lower() == "auto":
         vlm = snapshot.get("vlm", {})
         if not isinstance(vlm, dict):
@@ -197,10 +197,10 @@ def _load_and_freeze_config(
         runtime = EmbeddingRuntimeConfig(
             base_url="auto",
             manage_lifecycle=bool(vlm.get("manage_lifecycle", False)),
-            launch_mode=str(vlm.get("launch_mode", "none") or "none").lower(),
-            wsl_distro=str(vlm.get("wsl_distro", "Ubuntu-20.04") or "Ubuntu-20.04"),
-            startup_timeout_s=float(vlm.get("startup_timeout_s", 120.0) or 120.0),
-            request_timeout_s=float(vlm.get("timeout_seconds", 120.0) or 120.0),
+            launch_mode=str(vlm.get("launch_mode") or "none").lower(),
+            wsl_distro=str(vlm.get("wsl_distro") or "Ubuntu-20.04"),
+            startup_timeout_s=float(vlm.get("startup_timeout_s") or 120.0),
+            request_timeout_s=float(vlm.get("timeout_seconds") or 120.0),
             embedding_model=str(judge.get("model_id", vlm.get("model", "llava:13b"))),
         )
         configured = OllamaRuntimeManager().resolve_base_url(runtime)

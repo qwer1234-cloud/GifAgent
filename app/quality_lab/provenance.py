@@ -77,13 +77,12 @@ def provenance_for_candidate(
     source_run_id = candidate["source_run_id"]
 
     # 1. Parse stored provenance (present for post-migration candidates).
-    stored: dict[str, Any] | None = None
-    pj = candidate.get("provenance_json")
-    if pj:
-        try:
-            stored = json.loads(pj)
-        except (json.JSONDecodeError, TypeError):
-            stored = None
+    pj = candidate["provenance_json"]
+    try:
+        decoded = json.loads(pj) if pj else None
+    except (json.JSONDecodeError, TypeError):
+        decoded = None
+    stored: dict[str, Any] = decoded or {}
 
     # 2. Resolve the originating task job.
     job = conn.execute(
@@ -126,15 +125,15 @@ def provenance_for_candidate(
         "source_video_sha256": candidate["source_video_sha256"],
         "source_video_path": candidate["source_video_path"],
         "source_fingerprint": task_video["fingerprint"] if task_video else None,
-        "artifact_id": candidate.get("artifact_id"),
-        "git_commit": stored.get("git_commit") if stored else None,
-        "config_hash": stored.get("config_hash") if stored else None,
-        "model_versions": stored.get("model_versions", {}) if stored else {},
-        "prompt_hashes": stored.get("prompt_hashes", {}) if stored else {},
-        "stage_versions": stored.get("stage_versions", {}) if stored else {},
+        "artifact_id": candidate["artifact_id"],
+        "git_commit": stored.get("git_commit"),
+        "config_hash": stored.get("config_hash"),
+        "model_versions": stored.get("model_versions", {}),
+        "prompt_hashes": stored.get("prompt_hashes", {}),
+        "stage_versions": stored.get("stage_versions", {}),
         "task_job": task_job,
         "task_video": task_video,
         "task_stages": task_stages,
         "task_artifacts": task_artifacts,
-        "provenance_json": candidate.get("provenance_json"),
+        "provenance_json": pj,
     }

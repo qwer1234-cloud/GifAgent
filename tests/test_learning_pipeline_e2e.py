@@ -7,6 +7,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from app.services.learning_jobs import (
     collect_learning_stats,
     default_services,
@@ -22,6 +24,9 @@ TINY_POLICY = {
     "min_negative_candidates": 1,
     "min_interval_hours": 0,
 }
+
+
+pytestmark = pytest.mark.usefixtures("qualification_embeddings")
 
 
 def _seed_learning_db(db_path: Path) -> None:

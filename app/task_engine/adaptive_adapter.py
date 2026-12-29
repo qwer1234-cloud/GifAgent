@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import sys
+import time
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -108,11 +110,28 @@ def run_adaptive_stage(
 
     timeout_s = stage_timeout_seconds(stage_name)
     if _runner is subprocess.run:
+        from app.pipeline.export_source import export_child_options
+
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         # Inherit stdout/stderr so the packaged console shows live progress.
         # The stage script also tees prints into work_dir/stage.log.
-        _runner(cmd, check=True, timeout=timeout_s, env=env)
+        options: AbstractContextManager[dict[str, Any]] = nullcontext({})
+        if stage_name == "gif_clip":
+            deadline = time.monotonic() + timeout_s
+
+            def seconds_left() -> float:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout_s)
+                return remaining
+
+            options = export_child_options(
+                video, input_manifest, clip_id, job_id, video_id, env, seconds_left=seconds_left,
+            )
+        with options as child_kwargs:
+            child_timeout = seconds_left() if stage_name == "gif_clip" else timeout_s
+            _runner(cmd, check=True, timeout=child_timeout, env=env, **child_kwargs)
     else:
         _runner(cmd, check=True, capture_output=True, timeout=timeout_s)
 

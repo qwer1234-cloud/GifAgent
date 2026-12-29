@@ -1,141 +1,90 @@
 #!/usr/bin/env python3
-"""Smoke test for the task engine — creates jobs, runs stages, verifies recovery.
+"""Exercise source task-engine leases, restart recovery and cancellation.
 
-Usage:
-    uv run python scripts/smoke_task_engine.py --exe <path> --data-dir <dir> --interruptions N
+    uv run python scripts/smoke_task_engine.py --data-dir <dir> --interruptions 2
 """
 
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import sys
-import time
-import uuid
+import tempfile
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# Ensure the project root is on sys.path so that ``from app…`` works when
-# the script is invoked directly (not via ``uv run``).
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from app.task_engine import (
-    RetryPolicy,
-    TaskRepository,
-    StageRecord,
-)
-
-# Production data directories that must NOT be used for smoke testing.
-_FORBIDDEN_DIRS = frozenset({
-    os.path.abspath("data"),
-    os.path.abspath("dist/GifAgentUI/data"),
-    os.path.realpath("data"),
-    os.path.realpath("dist/GifAgentUI/data"),
-})
+_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_ROOT))
 
 
 def _require_safe_data_dir(data_dir: str) -> Path:
     resolved = Path(data_dir).resolve()
-    abspath = os.path.abspath(str(resolved))
-    real = os.path.realpath(str(resolved))
-    if abspath in _FORBIDDEN_DIRS or real in _FORBIDDEN_DIRS:
-        print(
-            f"ERROR: data directory '{resolved}' is the configured production "
-            f"data directory. Refusing to run smoke test against production data.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
+    for root in (_ROOT, Path.cwd()):
+        for name in ("data", "dist/GifAgentUI/data"):
+            if resolved.is_relative_to((root / name).resolve()):
+                print(f"Refusing to use a production data directory: {resolved}", file=sys.stderr)
+                sys.exit(2)
     return resolved
 
 
-def _db_path(data_dir: Path) -> Path:
-    return data_dir / "task_state.db"
-
-
-def _main(exe: str | None, data_dir: Path, interruptions: int) -> int:
-    db_path = _db_path(data_dir)
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    policy = RetryPolicy(
-        max_attempts=3, base_delay_s=0.1, max_delay_s=1.0,
+def _run_smoke(work: Path, interruptions: int) -> None:
+    from app.task_engine import (
+        CreateJob, LeaseOwnershipError, TaskRepository, advance_job,
+        connect_task_db,
     )
-    repo = TaskRepository(db_path, retry_policy=policy)
-    print(f"Task state DB created at: {db_path}")
+    from app.task_engine.orchestrator import initialize_job
 
-    ok = True
+    db = work / "task_state.db"
+    video = work / "smoke_test_video.mp4"
+    video.write_bytes(b"synthetic discovery input")
+    now = datetime.now(timezone.utc)
+    with closing(connect_task_db(db)) as conn:
+        repo = TaskRepository(conn)
+        job = repo.create_job(CreateJob(str(work), "{}", extensions=".mp4"))
+        initialize_job(repo, job.job_id)
+        owner = "worker-0"
+        stage = repo.claim_stage(owner, now, lease_seconds=30)
+        if stage is None or stage.stage_name != "discover":
+            raise RuntimeError("Expected one discover stage")
+        print(f"[ok] created job {job.job_id} and claimed discover")
 
-    # 1. Create a job
-    job_id = uuid.uuid4().hex
-    repo.create_job(
-        job_id=job_id,
-        directory=str(data_dir),
-        config={},
-        job_limit=0,
-        extensions=".mp4,.ts",
-    )
-    print(f"  [ok] created job {job_id}")
+    # Simulate a worker exiting after its claim. Reopen the actual database
+    # and advance the claim clock deterministically instead of sleeping.
+    for attempt in range(1, interruptions + 1):
+        with closing(connect_task_db(db)) as conn:
+            repo = TaskRepository(conn)
+            replacement = f"worker-{attempt}"
+            if repo.claim_stage(replacement, now + timedelta(seconds=29)) is not None:
+                raise RuntimeError("Reclaimed a live lease")
+            now += timedelta(seconds=31)
+            reclaimed = repo.claim_stage(replacement, now, lease_seconds=30)
+            if (reclaimed is None or reclaimed.stage_id != stage.stage_id
+                    or reclaimed.attempt_count != attempt + 1):
+                raise RuntimeError("Failed to recover the original discover stage")
+            try:
+                repo.complete_stage(stage.stage_id, owner, "stale")
+            except LeaseOwnershipError:
+                pass
+            else:
+                raise RuntimeError("The previous worker committed after losing its lease")
+            owner = replacement
+            print(f"[ok] reclaimed discover after interruption {attempt}")
 
-    # 2. Add a video
-    video_id = uuid.uuid4().hex
-    video_path = str(data_dir / "smoke_test_video.mp4")
-    repo._insert_video(video_id, job_id, video_path, fingerprint="smoke-test-fp")
-    print(f"  [ok] created video {video_id}")
-
-    # 3. Add a stage
-    stage_id = uuid.uuid4().hex
-    clip_id = uuid.uuid4().hex
-    repo._insert_stage(
-        stage_id=stage_id,
-        video_id=video_id,
-        stage_name="materialize",
-        clip_id=clip_id,
-        input_key="smoke:video",
-    )
-    print(f"  [ok] created stage {stage_id}")
-
-    # 4. Claim and complete the stage
-    if interruptions > 0:
-        repo.conn.execute("BEGIN IMMEDIATE")
-    claimed = repo.claim_stage(worker_id="smoke-worker")
-    if claimed is None:
-        print("  [fail] no stage was claimed")
-        ok = False
-    else:
-        print(f"  [ok] claimed stage {claimed.stage_id}")
-        repo.complete_stage(
-            stage_id=claimed.stage_id,
-            worker_id="smoke-worker",
-            output_key="smoke:done",
-            output_path=None,
-        )
-        print(f"  [ok] completed stage {claimed.stage_id}")
-
-        # 5. Verify the stage is now succeeded
-        records = repo.find_stages(
-            video_id=video_id, statuses=frozenset({"succeeded"})
-        )
-        succeeded_stages = [s for s in records if s.stage_id == claimed.stage_id]
-        if succeeded_stages:
-            print(f"  [ok] verified stage status=succeeded")
-        else:
-            print(f"  [fail] stage not found as succeeded")
-            ok = False
-
-    # 6. Cancel and verify
-    repo.cancel_job(job_id)
-    job = repo.get_job(job_id)
-    if job is not None and job.status == "cancelled":
-        print(f"  [ok] cancelled job {job_id}")
-    else:
-        print(f"  [fail] job cancellation failed (status={job.status if job else None})")
-        ok = False
-
-    repo.close()
-    # Cleanup
-    if db_path.exists():
-        db_path.unlink()
-
-    return 0 if ok else 1
+    with closing(connect_task_db(db)) as conn:
+        repo = TaskRepository(conn)
+        repo.complete_stage(stage.stage_id, owner, "smoke:discover")
+        advance_job(repo, job.job_id)
+        successor = repo.claim_stage(owner, now)
+        if (successor is None or successor.stage_name != "sample"
+                or successor.video_id != stage.video_id):
+            raise RuntimeError("Discovery did not advance to sample")
+        print("[ok] completed discover and claimed sample")
+        repo.append_command(job.job_id, "cancel", {})
+        if advance_job(repo, job.job_id) != "cancelled":
+            raise RuntimeError("Cancellation failed")
+        if repo.claim_stage(owner, now + timedelta(hours=1)) is not None:
+            raise RuntimeError("Cancelled work was reclaimed")
+        print(f"[ok] cancelled job {job.job_id}")
 
 
 def main() -> None:
@@ -144,7 +93,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--exe",
-        help="Path to GifAgentUI.exe (optional, for packaged build verification)",
+        help="Legacy option, ignored by this source-only smoke test",
     )
     parser.add_argument(
         "--data-dir", required=True,
@@ -157,8 +106,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.interruptions < 0:
+        parser.error("--interruptions must be non-negative")
+    if args.exe:
+        print("--exe ignored: testing source code only", file=sys.stderr)
     data_dir = _require_safe_data_dir(args.data_dir)
-    sys.exit(_main(args.exe, data_dir, args.interruptions))
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=data_dir, prefix="gifagent-smoke-") as work:
+        _run_smoke(Path(work), args.interruptions)
 
 
 if __name__ == "__main__":

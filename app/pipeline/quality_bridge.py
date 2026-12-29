@@ -64,7 +64,7 @@ def _quality_config_from_pipeline_cfg(cfg: dict) -> QualityMoeConfig:
         cfg["quality_moe_config_hash"] = quality_config.config_hash
     elif quality_config.config_hash != expected_hash:
         raise ValueError("quality_moe config hash does not match the frozen snapshot")
-    judge_base_url = str(quality_config.judge.get("base_url", "") or "").strip()
+    judge_base_url = str(quality_config.judge.get("base_url") or "").strip()
     if judge_base_url and not _is_stable_http_url(judge_base_url):
         live = str(cfg.get("_live_vlm_base_url") or "").strip()
         if not live.startswith(("http://", "https://")):
@@ -163,12 +163,11 @@ def _quality_candidate_ledger(
     ledger: list[dict] = []
     for candidate in candidates:
         candidate_id = str(candidate["candidate_id"])
+        context = _quality_hard_gate_context(candidate)
         entry = {
-            "candidate_id": str(candidate["candidate_id"]),
-            "hard_gate_context": _quality_hard_gate_context(candidate),
-            "hard_gate_context_hash": _quality_evidence_hash(
-                _quality_hard_gate_context(candidate)
-            ),
+            "candidate_id": candidate_id,
+            "hard_gate_context": context,
+            "hard_gate_context_hash": _quality_evidence_hash(context),
         }
         assessment = assessments_by_id.get(candidate_id)
         provenance = assessment.get("provenance") if assessment else None
@@ -201,41 +200,30 @@ def _enrich_quality_assessment(
     hard_gate_context = _quality_hard_gate_context(candidate)
     enriched["hard_gate_context"] = hard_gate_context
     enriched["hard_gate_context_hash"] = _quality_evidence_hash(hard_gate_context)
-    evidence = enriched.get("evidence", [])
-    enriched["evidence_hashes"] = [
-        _quality_evidence_hash(item) for item in evidence if isinstance(item, dict)
-    ]
+    evidence = [item for item in enriched.get("evidence", []) if isinstance(item, dict)]
+    enriched["evidence_hashes"] = [_quality_evidence_hash(item) for item in evidence]
     repair = enriched.get("repair")
-    selected_recipe_id = None
-    if (
-        enriched.get("effective_decision") == QualityDecision.KEEP_FOR_REPAIR.value
-        and isinstance(repair, dict)
-    ):
-        selected_recipe_id = repair.get("recipe_id")
-    enriched["selected_recipe_id"] = selected_recipe_id
+    if not isinstance(repair, dict):
+        repair = {}
+    enriched["selected_recipe_id"] = (
+        repair.get("recipe_id")
+        if enriched.get("effective_decision") == QualityDecision.KEEP_FOR_REPAIR.value
+        else None
+    )
 
-    available_scores = [
-        float(score)
-        for item in evidence
-        if isinstance(item, dict)
-        and item.get("status") == EvidenceStatus.AVAILABLE.value
-        and item.get("signal_family") != "repair_delta"
-        for score in (item.get("scores") or {}).values()
-        if isinstance(score, (int, float)) and not isinstance(score, bool)
-    ]
-    repaired_scores = [
-        float(score)
-        for item in evidence
-        if isinstance(item, dict)
-        and item.get("status") == EvidenceStatus.AVAILABLE.value
-        and item.get("signal_family") == "repair_delta"
-        for score in (item.get("scores") or {}).values()
-        if isinstance(score, (int, float)) and not isinstance(score, bool)
-    ]
+    available_scores: list[float] = []
+    repaired_scores: list[float] = []
+    for item in evidence:
+        if item.get("status") != EvidenceStatus.AVAILABLE.value:
+            continue
+        scores = repaired_scores if item.get("signal_family") == "repair_delta" else available_scores
+        for score in (item.get("scores") or {}).values():
+            if isinstance(score, (int, float)) and not isinstance(score, bool):
+                scores.append(float(score))
     current_quality = (
         sum(available_scores) / len(available_scores) if available_scores else None
     )
-    quality_gain = repair.get("quality_gain") if isinstance(repair, dict) else None
+    quality_gain = repair.get("quality_gain")
     enriched["current_quality"] = current_quality
     if repaired_scores:
         enriched["recoverable_quality"] = sum(repaired_scores) / len(repaired_scores)
@@ -496,7 +484,7 @@ _QUALITY_SOURCE_HASH_CACHE: dict[tuple[object, ...], str] = {}
 
 
 def _stable_source_sha256(video_path: str) -> str:
-    """Hash a stable source once per process/stat identity."""
+    """Verify source bytes and check the file identity before and after reading."""
     absolute_path = os.path.abspath(video_path)
     try:
         before = os.stat(absolute_path)
@@ -509,7 +497,9 @@ def _stable_source_sha256(video_path: str) -> str:
         before.st_ctime_ns,
         getattr(before, "st_ino", 0),
     )
-    cached = _QUALITY_SOURCE_HASH_CACHE.get(stat_identity)
+    # Windows ctime is creation time. Same-size rewrites can restore mtime
+    # without changing this signature, so only a live lease permits reuse.
+    cached = _QUALITY_SOURCE_HASH_CACHE.get(stat_identity) if os.name != "nt" else None
     if cached is not None:
         return cached
     digest = hashlib.sha256()
@@ -530,7 +520,8 @@ def _stable_source_sha256(video_path: str) -> str:
     if after_identity != stat_identity:
         raise ValueError("quality source changed while its identity was verified")
     value = digest.hexdigest()
-    _QUALITY_SOURCE_HASH_CACHE[stat_identity] = value
+    if os.name != "nt":
+        _QUALITY_SOURCE_HASH_CACHE[stat_identity] = value
     return value
 
 
@@ -546,7 +537,7 @@ def _quality_source_sha256(assessment: object) -> str | None:
 
 
 def _assert_quality_source_unchanged(
-    video_path: str, assessment: object,
+    video_path: str, assessment: object, *, verified_sha256: str | None = None,
 ) -> str | None:
     if not isinstance(assessment, dict):
         return None
@@ -555,7 +546,7 @@ def _assert_quality_source_unchanged(
         # Hard-gated / unavailable assessments use sentinels like
         # "not_checked" and must not abort GIF export.
         return None
-    actual = _stable_source_sha256(video_path)
+    actual = verified_sha256 if verified_sha256 is not None else _stable_source_sha256(video_path)
     if actual != expected:
         raise ValueError("quality source changed after assessment")
     return expected

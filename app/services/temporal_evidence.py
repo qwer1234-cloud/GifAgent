@@ -125,6 +125,7 @@ class TemporalEvidenceCache:
         self.decoded_frame_count = 0
 
     def _decode_range(self, path: Path, indexes: list[int], config: TemporalScanConfig) -> None:
+        identity = _identity(path)
         for attempt in range(2):
             capture = cv2.VideoCapture(str(path))
             if not capture.isOpened():
@@ -147,26 +148,28 @@ class TemporalEvidenceCache:
                     int(round(index * config.fps / source_fps))
                     for index in source_indexes
                 }
-                first_source_index = min(source_indexes)
-                capture.set(cv2.CAP_PROP_POS_FRAMES, first_source_index)
-                while wanted:
-                    ok, image = capture.read()
-                    if not ok:
-                        break
+                last_source_index = max(source_indexes)
+                capture.set(cv2.CAP_PROP_POS_FRAMES, min(source_indexes))
+                while wanted and capture.grab():
                     source_index = int(round(capture.get(cv2.CAP_PROP_POS_FRAMES) - 1))
-                    if source_index > max(source_indexes):
+                    if source_index > last_source_index:
                         break
                     sample_index = int(round(source_index * config.fps / source_fps))
                     if sample_index not in wanted:
                         continue
+                    ok, image = capture.retrieve()
+                    if not ok:
+                        break
                     gray, hsv = _resize(image, config.width)
-                    key = (_identity(path), config.fps, config.width, sample_index)
+                    key = (identity, config.fps, config.width, sample_index)
                     is_new = key not in self._frames
                     self._frames[key] = TemporalFrame(sample_index, sample_index / config.fps, gray, hsv)
                     if is_new:
                         self.decoded_frame_count += 1
                     wanted.remove(sample_index)
                 if not wanted:
+                    if _identity(path) != identity:
+                        raise TemporalMediaError("source changed during temporal scan")
                     return
             finally:
                 capture.release()

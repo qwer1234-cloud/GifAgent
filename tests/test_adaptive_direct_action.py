@@ -1,11 +1,107 @@
+import json
 import math
+from types import SimpleNamespace
 
 import pytest
 
 from app.services.action_pipeline import ActionMaterialization
 from scripts import test_video_adaptive
 from app.pipeline.stages import rank_dedup as rank_dedup_stage
-from tests.test_adaptive_direct_transition import _run_direct_pipeline_fixture
+from tests.test_adaptive_direct_transition import _cfg, _run_direct_pipeline_fixture
+
+
+def _run_rescore_stage(tmp_path, monkeypatch, outcomes, *, enabled=True, sibling=False):
+    """Run the real guard and rank loops without video decoding or model calls."""
+    from app.services import action_pipeline
+    from tests.test_action_pipeline import _clip, _frame, _guard
+
+    stage = rank_dedup_stage
+    cfg = {**_cfg(), "transition_rescore_split_segments": enabled,
+           "embed_dedup_enabled": False}
+    frames = tmp_path / "frame.jpg"
+    frames.write_bytes(b"mock")
+    source = tmp_path / "movie.mp4"
+    source.write_bytes(b"source")
+    clips = [_clip(start_s=i * 5.0, end_s=i * 5.0 + 4.0, anchor_s=i * 5.0 + 2.0)
+             for i in range(len(outcomes))]
+    upstream = {"clips": clips, "scored_frames": [_frame(52.0)] if sibling else []}
+    monkeypatch.setattr(stage, "_read_upstream_manifest", lambda *a: upstream)
+    monkeypatch.setattr(stage, "_rank_video_duration", lambda *_: 60.0)
+    monkeypatch.setattr(stage.TemporalEvidenceCache, "scan", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        action_pipeline, "guard_candidate_window",
+        lambda path, start, end, *a, **kw: (
+            _guard((start, end), (50.0, 54.0), action="split") if sibling else _guard((start, end))
+        ),
+    )
+    monkeypatch.setattr(stage, "_apply_boundary_snaps", lambda *a: {})
+    calls = []
+
+    def extract(*args, **kwargs):
+        if not enabled:
+            pytest.fail("Disabled rescoring should not extract frames")
+        outcome = outcomes[len(calls)]
+        calls.append(outcome)
+        if outcome == "extract_exception":
+            raise OSError("decode")
+        return [SimpleNamespace(ok=outcome != "extract_failed", path=str(frames))]
+
+    def score(**kwargs):
+        assert kwargs["threshold"] == cfg["worthiness_threshold"]
+        outcome = calls[-1]
+        if outcome == "offline":
+            raise TimeoutError("offline")
+        if outcome == "bad_payload":
+            return {"gif_worthiness": math.nan}, None
+        if outcome == "ok":
+            return {"gif_worthiness": 0.8, "caption": "valid"}, None
+        return None, outcome
+
+    monkeypatch.setattr(stage, "extract_frames", extract)
+    monkeypatch.setattr(stage, "_score_vlm_frame", score)
+    stage._stage_rank_dedup(
+        str(source), str(tmp_path), str(tmp_path), cfg,
+        {"synthesize_manifest": [{"artifact_kind": "synthesize_manifest", "stage_id": "s",
+                                  "artifact_id": "a", "sha256": "a" * 64, "size_bytes": 1}]},
+    )
+    return json.loads((tmp_path / "rank_dedup_manifest.json").read_text(encoding="utf-8"))
+
+
+def test_all_technical_rescore_failures_do_not_publish_zero(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match="Action rescore") as err:
+        _run_rescore_stage(tmp_path, monkeypatch, [
+            "extract_failed", "extract_exception", "offline", "connection refused",
+            "invalid gif_worthiness: bad", "parse_error: malformed", "bad_payload",
+        ])
+    assert "extract_failed=2" in str(err.value)
+    assert "service_failed=2" in str(err.value)
+    assert "invalid_score=3" in str(err.value)
+    assert not (tmp_path / "rank_dedup_manifest.json").exists()
+
+
+@pytest.mark.parametrize(("enabled", "reason"), [(False, "disabled"), (True, "rejected")])
+def test_legitimate_rescore_skips_can_still_publish_zero(tmp_path, monkeypatch, enabled, reason):
+    manifest = _run_rescore_stage(tmp_path, monkeypatch, [None], enabled=enabled)
+    assert manifest["clip_count"] == 0
+    assert manifest["action_guard"]["rescore"][reason] == 1
+
+
+def test_rescore_failures_are_counted_across_clips_without_losing_success(tmp_path, monkeypatch):
+    manifest = _run_rescore_stage(tmp_path, monkeypatch, ["offline", "ok", "bad_payload"])
+    assert manifest["clip_count"] == 1
+    assert manifest["clips"][0]["gif_worthiness"] == pytest.approx(0.8)
+    assert manifest["action_guard"]["rescore"] == {
+        "attempted": 3, "succeeded": 1, "extract_failed": 0, "service_failed": 1,
+        "invalid_score": 1, "disabled": 0, "rejected": 0,
+    }
+
+
+def test_every_rescore_can_fail_when_a_scored_sibling_is_still_available(tmp_path, monkeypatch):
+    manifest = _run_rescore_stage(tmp_path, monkeypatch, ["offline"], sibling=True)
+    assert manifest["clip_count"] == 1
+    assert manifest["clips"][0]["best_frame_ts"] == 52.0
+    counts = manifest["action_guard"]["rescore"]
+    assert counts["attempted"] == counts["service_failed"] == 1
 
 
 def _action_clip(

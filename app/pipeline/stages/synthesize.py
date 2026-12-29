@@ -1,7 +1,7 @@
 """Stage 5: synthesize -- LLM synthesis + clip merging."""
 from __future__ import annotations
 
-from app.pipeline.stage_io import _make_artifact, _read_upstream_manifest, _save_manifest
+from app.pipeline.stage_manifests import _make_artifact, _read_upstream_manifest, _save_manifest
 from app.services.clip_merge import merge_scored_frames_into_clips
 
 
@@ -20,6 +20,7 @@ def _stage_synthesize(
     """
     refine_manifest = _read_upstream_manifest(inputs, "refine_manifest", "synthesize")
     scored_frames = refine_manifest.get("frames", [])
+    sampling_arms = refine_manifest.get("sampling_arms")
 
     MERGE_GAP = cfg["merge_gap"]
     MERGE_SCORE_THRESHOLD = cfg["merge_score_threshold"]
@@ -39,47 +40,35 @@ def _stage_synthesize(
             "caption": sf.get("caption", ""),
         })
 
-    if not clips_data:
-        manifest = {
-            "schema_version": 1,
-            "stage": "synthesize",
-            "clip_count": 0,
-            "clips": [],
-            # Rank/dedup needs the refined evidence to select a segment-local
-            # best frame after a transition split.  Keep clips unchanged for
-            # consumers of v1 manifests.
-            "scored_frames_version": 1,
-            "scored_frames": [],
-            "output_key": "synthesize",
+    evidence_groups = {None: clips_data}
+    if sampling_arms is not None:
+        scores_by_ts = {frame["timestamp"]: frame for frame in scored_frames}
+        evidence_groups = {
+            arm: [scores_by_ts[ts] for ts in timestamps if ts in scores_by_ts]
+            for arm, timestamps in sampling_arms.items()
         }
-        manifest_path = _save_manifest(work_dir, "synthesize", manifest)
-        return {
-            "output_key": "synthesize",
-            "clip_count": 0,
-            "_artifacts": [_make_artifact(manifest_path, "synthesize_manifest")],
-        }
-
-    # Region-aware merge (shared with direct mode)
-    merged = merge_scored_frames_into_clips(
-        clips_data,
-        merge_gap=MERGE_GAP,
-        merge_score_threshold=MERGE_SCORE_THRESHOLD,
-        max_merge_span_s=MAX_MERGE_SPAN_S,
-        peak_threshold=MERGE_PEAK_THRESHOLD,
-    )
     clips = []
-    for clip in merged:
-        best = clip["best_frame"]
-        clips.append({
-            "start_ts": clip["start_ts"],
-            "end_ts": clip["end_ts"],
-            "best_frame_ts": best["timestamp"],
-            "best_frame_path": best.get("path", ""),
-            "frame_count": clip["frame_count"],
-            "gif_worthiness": clip["gif_worthiness"],
-            "emotional_core": clip.get("emotional_core", "?"),
-            "caption": best.get("caption", ""),
-        })
+    for arm, evidence in evidence_groups.items():
+        for clip in merge_scored_frames_into_clips(
+            evidence,
+            merge_gap=MERGE_GAP,
+            merge_score_threshold=MERGE_SCORE_THRESHOLD,
+            max_merge_span_s=MAX_MERGE_SPAN_S,
+            peak_threshold=MERGE_PEAK_THRESHOLD,
+        ):
+            candidate = {
+                "start_ts": clip["start_ts"],
+                "end_ts": clip["end_ts"],
+                "best_frame_ts": clip["best_frame_ts"],
+                "best_frame_path": clip["best_frame_path"],
+                "frame_count": clip["frame_count"],
+                "gif_worthiness": clip["gif_worthiness"],
+                "emotional_core": clip["emotional_core"],
+                "caption": clip["caption"],
+            }
+            if arm is not None:
+                candidate.update(sampling_arm=arm, sex_act=clip["sex_act"])
+            clips.append(candidate)
 
     print(
         f"  Merged into {len(clips)} clips "
@@ -90,7 +79,7 @@ def _stage_synthesize(
     for clip in clips:
         clip["summary"] = ""
         clip["tags"] = []
-    if clip_llm:
+    if clip_llm and clips:
         try:
             _synthesize_clips_with_llm(clips, cfg)
         except Exception as e:
@@ -105,6 +94,8 @@ def _stage_synthesize(
         "scored_frames": scored_frames,
         "output_key": "synthesize",
     }
+    if sampling_arms is not None:
+        manifest["sampling_arms"] = sampling_arms
     manifest_path = _save_manifest(work_dir, "synthesize", manifest)
 
     return {

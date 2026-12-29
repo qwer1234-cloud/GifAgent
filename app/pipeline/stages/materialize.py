@@ -7,7 +7,10 @@ import os
 import re
 
 from app.pipeline.quality_bridge import _QUALITY_LINEAGE_FIELDS
-from app.pipeline.stage_io import _make_artifact, _save_manifest
+from app.pipeline.ranking import FAVORITE_RANK_SCORE_FIELDS
+from app.pipeline.stage_manifests import _make_artifact, _save_manifest
+from app.services.export_cleanup import ExportDirectoryLock, check_export_owner
+from app.services.export_paths import video_export_directory
 from app.services.library_ingest import ingest_succeeded_gifs_into_library
 from app.services.potplayer_bookmarks import PotPlayerBookmark, write_pbf_file
 
@@ -20,13 +23,30 @@ def _stage_materialize(
     inputs: dict | None = None,
     config_data: dict | None = None,
 ) -> dict:
+    """Protect the media, bookmark and result files as one export directory."""
+    config = config_data or {}
+    directory = video_export_directory(
+        video_path, config.get("export_base_dir") or "data/exports/adaptive_test",
+        source_root=config.get("_export_source_root"),
+    )
+    with ExportDirectoryLock(directory):
+        # Different extensions and independent source roots can map to the
+        # same output stem. A media conflict name cannot protect the sidecars.
+        check_export_owner(directory, video_path)
+        return _materialize_locked(video_path, str(directory), work_dir, cfg, inputs, config_data)
+
+
+def _materialize_locked(
+    video_path: str, formal_export_dir: str, work_dir: str, cfg: dict,
+    inputs: dict | None, config_data: dict | None,
+) -> dict:
     """Aggregate successful GIFs, publish to formal export dir, write PBF and result JSON.
 
     P0-3 enhancements:
       - Checks destination before publishing (same SHA=idempotent, different
         SHA=conflict handling, non-existent=normal publish).
       - Temp files use unique per-stage names (not shared across jobs).
-      - Temp files on same volume for atomic os.replace().
+      - Same-volume temporary media files are installed without overwriting.
       - On failure, cleans up temp files but does NOT delete historical files.
       - result JSON, PBF, and materialize manifest generated AFTER all GIFs published.
       - Only references successfully published GIFs in result JSON/PBF.
@@ -202,14 +222,11 @@ def _stage_materialize(
             "end_ts": meta.get("end_ts", 0),
         })
 
+    ranking_mode = cfg.get("ranking_mode", "base")
+    if ranking_mode == "favorite_similarity":
+        successful_gifs.sort(key=lambda gif: gif.get("rank", float("inf")))
+
     # ---- P0-3: Publish to formal export directory with overwrite protection ----
-    export_base = (config_data or {}).get("export_base_dir") or "data/exports/adaptive_test"
-    formal_export_dir = os.path.join(export_base, video_name)
-    os.makedirs(formal_export_dir, exist_ok=True)
-
-    # P0-3: Find the volume of the formal export directory for temp files.
-    formal_volume = os.path.splitdrive(os.path.abspath(formal_export_dir))[0] or "/"
-
     succeeded_formal = []
     materialize_failures = []
     temp_files_created: list[str] = []  # for cleanup on failure
@@ -230,6 +247,24 @@ def _stage_materialize(
     # P0-2: per-stage temp-file tag (work_dir embeds the stage_id).
     stage_id_tag = hashlib.sha256(work_dir.encode()).hexdigest()[:12]
 
+    def _check_existing(target_path: str, target_name: str, new_sha: str) -> str:
+        try:
+            existing_sha = _sha_of(target_path)
+        except OSError as exc:
+            materialize_failures.append({
+                "clip_id": gm.get("clip_id"),
+                "reason": f"cannot_read_existing: {exc}",
+            })
+            return "failed"
+        if existing_sha != new_sha:
+            return "conflict"
+        print(f"  [idempotent] {target_name}: same SHA-256, reusing existing file")
+        succeeded_formal.append({
+            **gm, "gif_name": target_name,
+            "formal_path": os.path.abspath(target_path),
+        })
+        return "idempotent"
+
     def _publish_to(target_path: str, target_name: str, new_sha: str) -> str:
         """Publish ``src`` to ``target_path``.
 
@@ -240,22 +275,7 @@ def _stage_materialize(
         ``succeeded_formal`` with its (possibly conflict) ``gif_name``.
         """
         if os.path.exists(target_path):
-            try:
-                existing_sha = _sha_of(target_path)
-            except OSError as exc:
-                materialize_failures.append({
-                    "clip_id": gm.get("clip_id"),
-                    "reason": f"cannot_read_existing: {exc}",
-                })
-                return "failed"
-            if existing_sha == new_sha:
-                print(f"  [idempotent] {target_name}: same SHA-256, reusing existing file")
-                succeeded_formal.append({
-                    **gm, "gif_name": target_name,
-                    "formal_path": os.path.abspath(target_path),
-                })
-                return "idempotent"
-            return "conflict"
+            return _check_existing(target_path, target_name, new_sha)
         # Target absent -> copy to unique same-volume temp, verify, atomic rename.
         tmp_name = f".{target_name}.{stage_id_tag}.{uuid.uuid4().hex[:8]}.tmp"
         tmp_path = os.path.join(formal_export_dir, tmp_name)
@@ -285,7 +305,16 @@ def _stage_materialize(
             })
             return "failed"
         try:
-            os.replace(tmp_path, target_path)
+            # An external writer may have created the target during copy.
+            # Windows rename fails on collisions. POSIX rename overwrites.
+            if os.name == "nt":
+                os.rename(tmp_path, target_path)
+            else:
+                os.link(tmp_path, target_path)
+                _safe_remove(tmp_path)
+        except FileExistsError:
+            _safe_remove(tmp_path)
+            return _check_existing(target_path, target_name, new_sha)
         except OSError as exc:
             _safe_remove(tmp_path)
             materialize_failures.append({
@@ -354,7 +383,7 @@ def _stage_materialize(
             bookmarks.append(PotPlayerBookmark(
                 start_s=float(gm.get("start_ts", 0)),
                 end_s=float(gm.get("end_ts", 0)),
-                rank=i + 1,
+                rank=int(gm.get("rank", i + 1)),
                 score=1.0,
                 merged=False,
                 caption=f"#{gm.get('clip_id', '')[:8]}",
@@ -392,6 +421,7 @@ def _stage_materialize(
         "video_path": os.path.abspath(video_path),
         "formal_export_dir": os.path.abspath(formal_export_dir),
         "gif_count": len(succeeded_formal),
+        "ranking_mode": ranking_mode,
         "succeeded": [
             {
                 "clip_id": gm.get("clip_id"),
@@ -403,7 +433,7 @@ def _stage_materialize(
                 "size_bytes": _published_size(gm),
                 **{
                     field: gm[field]
-                    for field in ("rank", "export_sequence")
+                    for field in ("rank", "export_sequence", "final_score", *FAVORITE_RANK_SCORE_FIELDS)
                     if field in gm
                 },
                 **{
@@ -423,6 +453,10 @@ def _stage_materialize(
         "cancelled": cancelled_clips,
         "gif_clip_terminal_statuses": terminal_statuses,
     }
+    for meta in clip_meta.values():
+        if "favorite_ranking" in meta:
+            result_json["favorite_ranking"] = meta["favorite_ranking"]
+            break
     result_json_path = os.path.join(formal_export_dir, f"{video_name}_result.json")
     tmp_result = result_json_path + ".tmp"
     with open(tmp_result, "w", encoding="utf-8") as f:

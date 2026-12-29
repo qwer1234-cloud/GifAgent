@@ -11,7 +11,6 @@ from app.task_engine.models import (
     ArtifactRef,
     CreateJob,
     JobRecord,
-    JobStatus,
     RetryPolicy,
     StageError,
     StageName,
@@ -31,6 +30,7 @@ from app.task_engine.execution_models import (
     SubmissionResult,
 )
 from app.task_engine.execution_scopes import scopes_overlap
+from app.task_engine.fingerprints import config_hash_from_json as _config_hash_from_json
 from app.task_engine.result_snapshots import ResultSnapshotPayload
 
 _ACTIVE_JOB_STATUSES = ("pending", "leased", "running", "retry_wait", "needs_attention")
@@ -41,9 +41,10 @@ class TaskEngineError(Exception):
 
 
 class ActiveJobConflictError(TaskEngineError):
-    def __init__(self, message: str, existing_job_id: str = ""):
+    def __init__(self, message: str, existing_job_id: str = "", existing_job_status: str = ""):
         super().__init__(message)
         self.existing_job_id = existing_job_id
+        self.existing_job_status = existing_job_status
 
 
 class LeaseOwnershipError(TaskEngineError):
@@ -117,6 +118,8 @@ class TaskRepository:
     ):
         self._conn = conn
         self._retry_policy = retry_policy or RetryPolicy()
+        # Keep only identities, never the full ranking/quality documents.
+        self._verified_fanouts: dict[str, tuple[str, str, frozenset[str]]] = {}
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -137,7 +140,7 @@ class TaskRepository:
         return JobRecord(
             job_id=result.job_id,
             directory=command.directory,
-            status=cast(JobStatus, result.job_status),
+            status=result.job_status,
         )
 
     def assert_no_active_overlap(
@@ -156,7 +159,7 @@ class TaskRepository:
         """
         conn = self._conn
         rows = conn.execute(
-            """SELECT job_id, directory, config_json FROM task_jobs
+            """SELECT job_id, status, directory, config_json FROM task_jobs
                WHERE status IN ('pending','leased','running',
                                 'retry_wait','needs_attention')"""
         ).fetchall()
@@ -172,9 +175,10 @@ class TaskRepository:
                 directory, new_paths, row["directory"], existing_paths
             ):
                 raise ActiveJobConflictError(
-                    f"An active job ({row['job_id']}) with an overlapping "
+                    f"A {row['status']} job ({row['job_id']}) with an overlapping "
                     f"scope already exists (directory {row['directory']!r})",
                     existing_job_id=row["job_id"],
+                    existing_job_status=row["status"],
                 )
 
     def commit_strict_initialization(
@@ -201,7 +205,7 @@ class TaskRepository:
                 "strict initialization requires at least one prepared video",
             )
         conn = self._conn
-        if hasattr(conn, "in_transaction") and conn.in_transaction:
+        if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -278,7 +282,7 @@ class TaskRepository:
         transaction.
         """
         conn = self._conn
-        if hasattr(conn, "in_transaction") and conn.in_transaction:
+        if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -337,7 +341,7 @@ class TaskRepository:
         directory = command.directory
         video_paths = tuple(config.get("video_paths") or ())
         conn = self._conn
-        if hasattr(conn, "in_transaction") and conn.in_transaction:
+        if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         job_id = uuid.uuid4().hex
@@ -516,6 +520,99 @@ class TaskRepository:
             attempt_count=0,
         )
 
+    def ensure_clip_fanout(self, video_id: str, job_id: str) -> bool:
+        """Reconcile the ranked clip IDs as a unit. False means the job moved on."""
+        from app.task_engine.artifacts.resolve import rank_manifest_row, read_rank_for_fanout
+
+        conn = self._conn
+        rank = rank_manifest_row(conn, video_id)
+        identity = (rank["artifact_id"], rank["sha256"])
+
+        def existing_ids() -> list[str]:
+            return [row[0] for row in conn.execute(
+                "SELECT clip_id FROM task_stages WHERE video_id=? AND stage_name='gif_clip'",
+                (video_id,),
+            )]
+
+        cached = self._verified_fanouts.get(video_id)
+        if cached is not None and cached[:2] == identity:
+            current = existing_ids()
+            if len(current) == len(cached[2]) and frozenset(current) == cached[2] and (
+                current or conn.execute(
+                    "SELECT 1 FROM task_stages WHERE video_id=? AND stage_name='materialize'",
+                    (video_id,),
+                ).fetchone()
+            ):
+                return True
+
+        # File and lineage validation is expensive. Do it outside the write
+        # lock, then recheck the registered identity before adding any rows.
+        manifest = read_rank_for_fanout(conn, video_id, rank)
+        clip_ids = [clip["clip_id"] for clip in manifest["clips"]]
+        expected = frozenset(clip_ids)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            active = conn.execute(
+                """SELECT 1 FROM task_videos v JOIN task_jobs j USING(job_id)
+                   WHERE v.video_id=? AND j.job_id=?
+                     AND j.status IN ('pending','running','leased')
+                     AND v.status IN ('pending','running','leased')
+                     AND NOT EXISTS (SELECT 1 FROM task_commands c
+                                     WHERE c.job_id=j.job_id AND c.kind='cancel'
+                                       AND c.status='pending')""",
+                (video_id, job_id),
+            ).fetchone()
+            if not active:
+                conn.rollback()
+                return False
+            latest = rank_manifest_row(conn, video_id)
+            if (latest["artifact_id"], latest["sha256"]) != identity:
+                conn.rollback()
+                return False
+            current = existing_ids()
+            existing = set(current)
+            if len(existing) != len(current) or not existing <= expected:
+                raise ValueError(f"Unknown or duplicate gif_clip stages for video {video_id!r}")
+            pending: list[tuple[str, str | None, str]] = [
+                ("gif_clip", cid, f"from:rank_dedup:clip:{cid}")
+                for cid in clip_ids if cid not in existing
+            ]
+            if not expected and not conn.execute(
+                "SELECT 1 FROM task_stages WHERE video_id=? AND stage_name='materialize'",
+                (video_id,),
+            ).fetchone():
+                pending.append(("materialize", None, f"from:rank_dedup:{identity[0]}"))
+            if pending:
+                # Preserve the old manifest-order enqueueing even though
+                # every row now commits together. Claim order breaks
+                # timestamp ties by the random stage ID.
+                start = _utcnow()
+                inserts = []
+                for i, (name, cid, key) in enumerate(pending):
+                    ts = _iso(start + timedelta(microseconds=i))
+                    inserts.append((uuid.uuid4().hex, video_id, name, cid, key, ts, ts))
+                conn.executemany(
+                    """INSERT INTO task_stages (stage_id,video_id,stage_name,clip_id,
+                           input_key,status,attempt_count,created_at,updated_at)
+                       VALUES (?,?,?,?,?,'pending',0,?,?)""",
+                    inserts,
+                )
+                event = {
+                    "video_id": video_id, "job_id": job_id, "clip_count": len(expected),
+                    "action": "create_gif_clip_stages" if expected else "zero_clips_materialize_direct",
+                }
+                if "favorite_ranking" in manifest:
+                    event["favorite_ranking"] = manifest["favorite_ranking"]
+                self._append_event("rank_dedup.completed", event)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        if len(self._verified_fanouts) >= 256:
+            self._verified_fanouts.pop(next(iter(self._verified_fanouts)))
+        self._verified_fanouts[video_id] = (*identity, expected)
+        return True
+
     def claim_stage(
         self,
         worker_id: str,
@@ -527,7 +624,7 @@ class TaskRepository:
         lease_expires = _iso(now + timedelta(seconds=lease_seconds))
         conn = self._conn
         # Ensure no stale implicit transaction is open before BEGIN IMMEDIATE.
-        if hasattr(conn, "in_transaction") and conn.in_transaction:
+        if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -535,6 +632,13 @@ class TaskRepository:
                 """(status = 'pending'
                       OR (status = 'retry_wait' AND retry_at <= ?)
                       OR (status IN ('leased','running') AND lease_expires_at <= ?))""",
+                # Older workers could create successors just after cancellation.
+                # Never publish them, even after the command itself is consumed.
+                """NOT EXISTS (
+                       SELECT 1 FROM task_videos v JOIN task_jobs j USING(job_id)
+                       WHERE v.video_id=task_stages.video_id
+                         AND (j.status='cancelled' OR v.status='cancelled')
+                   )""",
                 # Materialize claim readiness is decided in SQL so a
                 # blocked materialize never hides later claimable stages:
                 # either every gif_clip stage of the video is terminal, or
@@ -618,7 +722,7 @@ class TaskRepository:
     def complete_stage(self, stage_id: str, worker_id: str, output_key: str) -> None:
         now_iso = _iso(_utcnow())
         conn = self._conn
-        if hasattr(conn, "in_transaction") and conn.in_transaction:
+        if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -686,7 +790,7 @@ class TaskRepository:
         )
 
         conn = self._conn
-        if hasattr(conn, "in_transaction") and conn.in_transaction:
+        if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -735,6 +839,15 @@ class TaskRepository:
                 raise ValueError(f"Video {video_id} not found for stage {stage_id}")
             job_id = job_row["job_id"]
             stage_clip_id = stage_row["clip_id"] or None
+
+            # Cancellation may have arrived during a long recovery hash.
+            # Serialize this check with the snapshot write. The command
+            # consumer will cancel the stage and release the lease.
+            if stage_name == "materialize" and conn.execute(
+                "SELECT 1 FROM task_commands WHERE job_id=? AND kind='cancel' "
+                "AND status='pending' LIMIT 1", (job_id,),
+            ).fetchone():
+                raise LeaseOwnershipError("Pending cancellation preempts publication commit")
 
             for ref in artifacts:
                 if ref.stage_id != stage_id:
@@ -891,7 +1004,7 @@ class TaskRepository:
         now_iso = _iso(now)
         conn = self._conn
         policy = self._retry_policy
-        if hasattr(conn, "in_transaction") and conn.in_transaction:
+        if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -943,13 +1056,16 @@ class TaskRepository:
             conn.rollback()
             raise
 
-    def list_events(self, *, after_id: int = 0, limit: int = 200) -> list[TaskEvent]:
+    def list_events(self, *, after_id: int = 0, limit: int = 200, latest: bool = False) -> list[TaskEvent]:
         limit = max(1, min(limit, 1000))
+        order = "DESC" if latest else "ASC"
         rows = self._conn.execute(
-            """SELECT event_id, kind, payload_json, created_at FROM task_events
-               WHERE event_id > ? ORDER BY event_id ASC LIMIT ?""",
+            f"""SELECT event_id, kind, payload_json, created_at FROM task_events
+                WHERE event_id > ? ORDER BY event_id {order} LIMIT ?""",
             (after_id, limit),
         ).fetchall()
+        if latest:
+            rows.reverse()
         return [
             TaskEvent(
                 event_id=row["event_id"],
@@ -1035,11 +1151,3 @@ def _selected_count_from_normalized(normalized_request_json: str) -> int:
         return len(paths)
     except (json.JSONDecodeError, TypeError):
         return 0
-
-
-def _config_hash_from_json(config_json: str | None) -> str:
-    try:
-        config = json.loads(config_json) if config_json else {}
-        return str(config.get("config_hash", "") or "")
-    except json.JSONDecodeError:
-        return ""

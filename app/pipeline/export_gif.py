@@ -32,6 +32,41 @@ def _ffmpeg_seconds(value: float) -> str:
     return rendered if rendered and rendered != "-0" else "0"
 
 
+def window_input_args(video_path: str, start: float, end: float) -> list[str]:
+    return ["ffmpeg", "-y", "-ss", _ffmpeg_seconds(start), "-t",
+            _ffmpeg_seconds(end - start), "-i", video_path]
+
+
+DEFAULT_WEBP_QUALITY = 80
+
+
+def webp_window_command(
+    video_path: str, start: float, end: float, video_filter: str,
+    quality: int = DEFAULT_WEBP_QUALITY,
+) -> list[str]:
+    """FFmpeg arguments for a looping animation, up to the output path."""
+    return [
+        *window_input_args(video_path, start, end), "-map", "0:v:0", "-an",
+        "-vf", video_filter, "-fps_mode", "passthrough", "-enc_time_base", "1:1000",
+        "-c:v", "libwebp_anim", "-quality", str(quality),
+        "-loop", "0",
+    ]
+
+
+def gif_window_commands(
+    video_path: str, start: float, end: float, video_filter: str,
+    cfg: dict, palette_path: str, gif_path: str,
+) -> tuple[list[str], list[str]]:
+    """Build the same palette and encoding commands for either entry point."""
+    source = window_input_args(video_path, start, end)
+    palettegen, paletteuse = _palette_filters_for(cfg)
+    return (
+        [*source, "-vf", f"{video_filter},{palettegen}", palette_path],
+        [*source, "-i", palette_path, "-lavfi",
+         f"{video_filter}[x];[x][1:v]{paletteuse}", gif_path],
+    )
+
+
 def _apply_boundary_snaps(
     clips: list[dict],
     video_path: str,

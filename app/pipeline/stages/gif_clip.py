@@ -1,27 +1,28 @@
-"""Stage 7: gif_clip -- export a single GIF for one clip."""
+"""Stage 7: encode one ranked clip as a looping WebP."""
 from __future__ import annotations
 
 import hashlib
 import os
-import subprocess
+from contextlib import AbstractContextManager, nullcontext
 
 from app.pipeline.export_gif import (
-    _ffmpeg_seconds,
-    _palette_filters_for,
+    webp_window_command,
     _single_frame_cap,
 )
+from app.pipeline.export_source import VerifiedExportSource, inherited_export_source, probe_export_duration
 from app.pipeline.quality_bridge import (
     _assert_quality_source_unchanged,
     _export_repair_recipe,
     _quality_config_from_pipeline_cfg,
     _quality_export_lineage,
 )
-from app.pipeline.stage_io import _make_artifact, _read_upstream_manifest, _save_manifest
+from app.pipeline.ranking import FAVORITE_RANK_SCORE_FIELDS
+from app.pipeline.stage_manifests import _make_artifact, _read_upstream_manifest, _save_manifest
 from app.pipeline.timing import current_timings
 from app.quality_moe.repair import build_ffmpeg_filter
-from app.services.batch_logging import format_gif_export_line, run_gif_export_attempt
-from app.services.gif_naming import build_gif_filename
-from app.services.gif_windows import build_export_window
+from app.services.batch_logging import format_gif_export_line, run_webp_export_attempt
+from app.services.gif_naming import assign_export_sequences, build_gif_filename
+from app.services.gif_windows import resolve_export_window
 from app.services.library_ingest import library_text_from_clip
 
 
@@ -33,16 +34,27 @@ def _stage_gif_clip(
     cfg: dict,
     clip_id: str | None = None,
     inputs: dict | None = None,
+    *, verified_source: VerifiedExportSource | None = None,
 ) -> dict:
-    """Read rank_dedup manifest, export exactly ONE GIF for *clip_id*.
+    """Read rank_dedup manifest, export exactly one animation for *clip_id*.
 
     Each gif_clip stage runs independently for a single clip.  Fails if
     *clip_id* is not found in the rank_dedup manifest.
     """
+    source_context: AbstractContextManager[VerifiedExportSource | None] = (
+        nullcontext(verified_source) if verified_source is not None else inherited_export_source(video_path)
+    )
+    with source_context as source:
+        return _export_clip(video_path, export_dir, work_dir, cfg, clip_id, inputs, source)
+
+
+def _export_clip(
+    video_path: str, export_dir: str, work_dir: str, cfg: dict,
+    clip_id: str | None, inputs: dict | None, source: VerifiedExportSource | None,
+) -> dict:
     rank_manifest = _read_upstream_manifest(inputs or {}, "rank_dedup_manifest", "gif_clip")
     clips = rank_manifest.get("clips", [])
 
-    GIF_FPS = cfg["gif_fps"]
     GIF_MAX_WIDTH = cfg["gif_max_width"]
     MIN_DURATION = cfg["min_duration"]
     MAX_DURATION = cfg["max_duration"]
@@ -58,43 +70,40 @@ def _stage_gif_clip(
         raise ValueError(f"clip_id {clip_id} not found in rank_dedup manifest")
 
     assessment = target_clip.get("quality_assessment")
-    _assert_quality_source_unchanged(video_path, assessment)
-
-    probe = subprocess.run(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            video_path,
-        ],
-        capture_output=True,
-        text=True,
+    checked_digest = _assert_quality_source_unchanged(
+        video_path, assessment, verified_sha256=source.sha256 if source else None,
     )
-    total_duration = float(probe.stdout.strip())
-    # Guarded segments are already exact safe intervals.  Re-centering them
-    # here could expand a split segment across its confirmed boundary.  Older
-    # rank/dedup manifests have no such marker, so retain the shared bounded
-    # window fallback for their legacy uncapped merged spans.
-    if target_clip.get("guarded_export_window"):
-        start_ts = float(target_clip["start_ts"])
-        end_ts = float(target_clip["end_ts"])
-        duration = end_ts - start_ts
-        if duration < 2.0 - 1e-6 or duration > 20.0 + 1e-6:
-            raise ValueError(
-                f"rank_dedup clip {clip_id} guarded action duration "
-                f"{duration:.6f}s is outside [2.000000, 20.000000]"
-            )
-    else:
-        window = build_export_window(
-            target_clip,
+    total_duration = source.duration if source else probe_export_duration(video_path)
+    if any("export_sequence" not in clip for clip in clips):
+        # Historical rank manifests have no sequence. Derive it from the
+        # complete selected set, never from stage completion/retry order.
+        assign_export_sequences(
+            clips,
             total_duration_s=total_duration,
             min_duration_s=MIN_DURATION,
             max_duration_s=MAX_DURATION,
             single_frame_max_duration_s=_single_frame_cap(cfg, MAX_DURATION),
         )
-        start_ts = window.start_s
-        end_ts = window.end_s
-        duration = window.duration_s
+    # Guarded segments are already exact safe intervals.  Re-centering them
+    # here could expand a split segment across its confirmed boundary.  Older
+    # rank/dedup manifests have no such marker, so retain the shared bounded
+    # window fallback for their legacy uncapped merged spans.
+    window = resolve_export_window(
+        target_clip,
+        total_duration_s=total_duration,
+        min_duration_s=MIN_DURATION,
+        max_duration_s=MAX_DURATION,
+        single_frame_max_duration_s=_single_frame_cap(cfg, MAX_DURATION),
+    )
+    start_ts = window.start_s
+    end_ts = window.end_s
+    duration = window.duration_s
+    if target_clip.get("guarded_export_window"):
+        if duration < 2.0 - 1e-6 or duration > 20.0 + 1e-6:
+            raise ValueError(
+                f"rank_dedup clip {clip_id} guarded action duration "
+                f"{duration:.6f}s is outside [2.000000, 20.000000]"
+            )
     if start_ts < 0 or end_ts > total_duration + 1e-6:
         raise ValueError(f"rank_dedup clip {clip_id} has an out-of-video window")
     if (
@@ -110,23 +119,23 @@ def _stage_gif_clip(
         )
 
     video_name = os.path.splitext(os.path.basename(video_path))[0]
-    gif_name = build_gif_filename(video_name, target_clip.get("rank", 1), start_ts, end_ts)
+    gif_name = build_gif_filename(
+        video_name, target_clip["export_sequence"], start_ts, end_ts,
+        sequence_width=len(str(len(clips))), extension="webp",
+    )
     gif_path = os.path.join(export_dir, gif_name)
 
     print(f"  Exporting clip {clip_id}: {start_ts:.2f}s - {end_ts:.2f}s -> {gif_name}")
 
-    palette_path = os.path.join(frames_dir, f"palette_{clip_id}.png")
-    ffmpeg_start = _ffmpeg_seconds(start_ts)
-    ffmpeg_duration = _ffmpeg_seconds(end_ts - start_ts)
     repair_recipe = _export_repair_recipe(
         assessment,
         candidate_id=str(clip_id or ""),
         quality_config=quality_config,
     )
     ffmpeg_filter = build_ffmpeg_filter(
-        repair_recipe, fps=GIF_FPS, max_width=GIF_MAX_WIDTH
+        repair_recipe, fps=None, max_width=GIF_MAX_WIDTH
     )
-    palettegen, paletteuse = _palette_filters_for(cfg)
+    command = webp_window_command(source.path if source else video_path, start_ts, end_ts, ffmpeg_filter)
     quality_lineage = _quality_export_lineage(
         assessment,
         candidate_id=str(clip_id or ""),
@@ -137,22 +146,7 @@ def _stage_gif_clip(
         repair_applied=repair_recipe is not None,
     )
     with current_timings().span("gif_export"):
-        attempt = run_gif_export_attempt(
-            palette_command=[
-                "ffmpeg", "-y", "-ss", ffmpeg_start, "-t", ffmpeg_duration,
-                "-i", video_path,
-                "-vf", f"{ffmpeg_filter},{palettegen}",
-                palette_path,
-            ],
-            gif_command=[
-                "ffmpeg", "-y", "-ss", ffmpeg_start, "-t", ffmpeg_duration,
-                "-i", video_path, "-i", palette_path,
-                "-lavfi", f"{ffmpeg_filter}[x];[x][1:v]{paletteuse}",
-                gif_path,
-            ],
-            palette_path=palette_path,
-            output_path=gif_path,
-        )
+        attempt = run_webp_export_attempt(command=command, output_path=gif_path)
     print(
         format_gif_export_line(
             video_name=video_name,
@@ -174,7 +168,7 @@ def _stage_gif_clip(
 
     if not attempt.success:
         raise RuntimeError(
-            f"GIF export failed for clip {clip_id}: {gif_path}: {attempt.error}"
+            f"WebP export failed for clip {clip_id}: {gif_path}: {attempt.error}"
         )
 
     gif_sha256 = hashlib.sha256()
@@ -190,6 +184,8 @@ def _stage_gif_clip(
         "clip_id": clip_id,
         "gif_path": os.path.abspath(gif_path),
         "gif_name": gif_name,
+        "rank": target_clip.get("rank", 1),
+        "export_sequence": target_clip["export_sequence"],
         "sha256": gif_sha256.hexdigest(),
         "start_ts": start_ts,
         "end_ts": end_ts,
@@ -199,8 +195,12 @@ def _stage_gif_clip(
         "output_key": f"gif_clip:{clip_id}",
         "quality_assessment": assessment,
         "library_text": library_text_from_clip(target_clip),
+        **{field: target_clip[field] for field in FAVORITE_RANK_SCORE_FIELDS if field in target_clip},
         **quality_lineage,
     }
+    if "favorite_ranking" in rank_manifest:
+        manifest["favorite_ranking"] = rank_manifest["favorite_ranking"]
+        manifest["final_score"] = target_clip["final_score"]
     if manifest["schema_version"] == 2:
         for field in (
             "action_boundary_mode",
@@ -234,6 +234,12 @@ def _stage_gif_clip(
         "gif_path": os.path.abspath(gif_path),
         "sha256": gif_sha256.hexdigest(),
         "clip_id": clip_id,
+        "export_source_identity": source.origin if source else "stage_local",
+        "export_source_duration_probes": int(source is None or source.measured),
+        "export_source_sha256_reads": int(
+            source is not None and source.measured and source.sha256 is not None
+            or checked_digest is not None and (source is None or source.sha256 is None)
+        ),
         "_artifacts": [
             _make_artifact(gif_path, "gif_file", clip_id=clip_id),
             _make_artifact(manifest_path, "gif_clip_manifest", clip_id=clip_id),

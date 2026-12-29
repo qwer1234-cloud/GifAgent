@@ -94,6 +94,35 @@ class TestNewTaskConfigFormat:
 class TestHistoricalConfigCompatibility:
     """Historical tasks with config_snapshot wrapper still parse correctly."""
 
+    @pytest.mark.parametrize("adaptive", [{}, {"sampling_mode": "fixed"}])
+    def test_historical_snapshot_uses_timed_sampling(self, adaptive):
+        from app.pipeline.config import extract_config
+        from app.quality_lab.config_builder import normalize_task_config
+
+        historical = {"config_snapshot": {"adaptive": {"sample_interval": 8, **adaptive}}}
+        parsed = extract_config(normalize_task_config(historical))
+
+        assert parsed["sampling_mode"] == "timed"
+        assert parsed["ranking_mode"] == "base"
+        assert parsed["sample_interval"] == 8
+
+    @pytest.mark.parametrize("adaptive, expected", [
+        ({}, "lighthouse_union"),
+        ({"sampling_mode": "timed"}, "timed"),
+        ({"sampling_mode": "lighthouse_union"}, "lighthouse_union"),
+    ])
+    def test_direct_snapshot_extracts_sampling_mode(self, adaptive, expected):
+        from app.pipeline.config import _extract_direct_snapshot_config
+
+        assert _extract_direct_snapshot_config({"adaptive": adaptive})["sampling_mode"] == expected
+
+    def test_direct_config_can_opt_in_to_favorite_ranking(self):
+        from app.pipeline.config import _extract_direct_snapshot_config
+
+        config = _extract_direct_snapshot_config({"adaptive": {"ranking_mode": "favorite_similarity"}})
+        assert config["ranking_mode"] == "favorite_similarity"
+        assert config["sampling_mode"] == "lighthouse_union"
+
     def test_normalize_config_from_config_snapshot_wrapper(self):
         """normalize_task_config should extract business config from config_snapshot."""
         # This test demonstrates the required behavior for Phase 3.

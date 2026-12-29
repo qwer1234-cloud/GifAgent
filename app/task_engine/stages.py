@@ -68,7 +68,10 @@ class StageContext:
 class StageAdapter(Protocol):
     """Protocol that every stage adapter must implement."""
 
-    name: StageName
-    version: str
+    @property
+    def name(self) -> StageName: ...
+
+    @property
+    def version(self) -> str: ...
 
     def run(self, context: StageContext) -> StageResult: ...

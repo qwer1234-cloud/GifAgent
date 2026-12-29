@@ -295,7 +295,7 @@ def write_regular(
             except StopIteration:
                 active.remove(layer)
 
-    n_shards = math.ceil(len(interleaved) / size) if interleaved else 0
+    n_shards = math.ceil(len(interleaved) / size)
     targets = [
         sprint_root / SHARDS_DIRNAME / f"{out_prefix}-{i + 1:03d}.input.jsonl"
         for i in range(n_shards)

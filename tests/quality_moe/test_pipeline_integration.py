@@ -528,22 +528,21 @@ def test_stage_gif_report_only_never_applies_recommended_repair_to_pixels(
         lambda *_a, **_k: object(),
     )
     filter_calls = []
+    build_filter = gif_clip_stage.build_ffmpeg_filter
 
     def fake_filter(recipe, *, fps, max_width):
         filter_calls.append((recipe, fps, max_width))
-        repair = ",eq=brightness=0.1" if recipe is not None else ""
-        return f"fps=12{repair},scale=320:-1:flags=lanczos"
+        return build_filter(recipe, fps=fps, max_width=max_width)
 
     monkeypatch.setattr(gif_clip_stage, "build_ffmpeg_filter", fake_filter)
     commands = {}
 
-    def fake_export(*, palette_command, gif_command, palette_path, output_path):
-        commands["palette"] = palette_command
-        commands["gif"] = gif_command
+    def fake_export(*, command, output_path):
+        commands["webp"] = command
         open(output_path, "wb").write(b"gif-bytes")
         return SimpleNamespace(success=True, size_bytes=9, error=None)
 
-    monkeypatch.setattr(gif_clip_stage, "run_gif_export_attempt", fake_export)
+    monkeypatch.setattr(gif_clip_stage, "run_webp_export_attempt", fake_export)
     export_dir = tmp_path / "exports"
     frames_dir = tmp_path / "frames"
     export_dir.mkdir()
@@ -555,13 +554,11 @@ def test_stage_gif_report_only_never_applies_recommended_repair_to_pixels(
     )
 
     assert len(filter_calls) == 1
-    assert filter_calls[0][0] is None
-    assert commands["palette"][commands["palette"].index("-vf") + 1] == (
-        "fps=12,scale=320:-1:flags=lanczos,palettegen"
-    )
-    assert commands["gif"][commands["gif"].index("-lavfi") + 1] == (
-        "fps=12,scale=320:-1:flags=lanczos[x];[x][1:v]paletteuse"
-    )
+    assert filter_calls == [(None, None, 320)]
+    args = commands["webp"]
+    assert args[args.index("-vf") + 1] == "scale=320:-1:flags=lanczos"
+    assert args[args.index("-c:v") + 1] == "libwebp_anim"
+    assert args[args.index("-quality") + 1] == "80"
     assert source.read_bytes() == b"source-remains-unchanged"
     manifest = json.loads(
         open(result["_artifacts"][1]["path"], encoding="utf-8").read()
@@ -660,7 +657,7 @@ def test_stage_gif_rejects_source_changed_after_quality_rank(
         export_called = True
         raise AssertionError("FFmpeg export must not run for a changed source")
 
-    monkeypatch.setattr(gif_clip_stage, "run_gif_export_attempt", forbidden_export)
+    monkeypatch.setattr(gif_clip_stage, "run_webp_export_attempt", forbidden_export)
     source.write_bytes(b"changed-after-rank")
 
     with pytest.raises(ValueError, match="source.*changed"):

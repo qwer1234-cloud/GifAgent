@@ -2,8 +2,8 @@
 """PyInstaller spec for GifAgent Web UI exe.
 
 Build:
-    uv run pip install pyinstaller
-    uv run pyinstaller build_exe.spec
+    uv run --no-sync --group agent python scripts/package_exe.py --check
+    See docs/safe-packaging.md for the verified build and recovery workflow.
 
 Output:
     dist/GifAgentUI/GifAgentUI.exe
@@ -67,6 +67,8 @@ hiddenimports += [
     "app.services.clip_dedup",
     "app.services.grid_select",
     "app.services.export_cleanup",
+    "app.services.export_paths",
+    "app.services.gif_naming",
     # Packaged stage-mode closure: scripts/test_video_adaptive.py is bundled
     # as data (PyInstaller does not statically analyze scripts/), so its
     # direct stage imports must be explicit hidden imports.
@@ -74,6 +76,7 @@ hiddenimports += [
     "app.services.action_pipeline",
     "app.services.export_ranking",
     "app.services.frame_extract",
+    "app.services.lighthouse",
     "app.services.gif_encode",
     "app.services.gif_windows",
     "app.services.boundary_snap",
@@ -91,6 +94,8 @@ hiddenimports += [
     "app.pipeline.ranking",
     "app.pipeline.scoring",
     "app.pipeline.stage_io",
+    "app.pipeline.stage_manifests",
+    "app.task_engine.business_config",
     "app.pipeline.stages",
     "app.pipeline.stages.discover",
     "app.pipeline.stages.gif_clip",
@@ -159,6 +164,7 @@ datas += [("scripts", "scripts")]
 # ``app`` is a namespace package, so collect_data_files("app") can skip it.
 # Keep UI assets explicit so the frozen workbench can load them at runtime.
 datas += [("app/ui/static/layout.css", "app/ui/static")]
+datas += [("app/ui/static/favorite_search.html", "app/ui/static")]
 datas += collect_data_files("app")
 
 a = Analysis(

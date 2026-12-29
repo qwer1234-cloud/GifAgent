@@ -58,6 +58,7 @@ def prepare_result_snapshot(
     outcome: str,
     *,
     context: StageContext,
+    recovering: bool = False,
 ) -> ResultSnapshotPayload:
     """Validate the materialize result pair and build the snapshot payload.
 
@@ -105,6 +106,8 @@ def prepare_result_snapshot(
     manifest_doc = _parse_json(manifest_bytes)
 
     format_version = validate_materialize_result_pair(result_doc, manifest_doc, context=context)
+    if recovering and result_doc["succeeded"]:
+        _verify_recovered_exports(result_doc, context)
 
     return ResultSnapshotPayload(
         job_id=context.job_id,
@@ -120,6 +123,27 @@ def prepare_result_snapshot(
         format_version=format_version,
         outcome=outcome,
     )
+
+
+def _verify_recovered_exports(result: dict[str, Any], context: StageContext) -> None:
+    """A verified JSON pair can outlive its media after an interrupted publish.
+
+    Do this only when recovering an uncommitted publication. Historical task
+    snapshots must stay readable after users move published files.
+    """
+    from app.task_engine.fingerprints import sha256_file
+
+    root = Path(context.config.get("export_base_dir") or "data/exports/adaptive_test").resolve()
+    directory = Path(result["formal_export_dir"]).resolve(strict=True)
+    if not directory.is_relative_to(root):
+        raise ExecutionError(ERROR_RESULT_INTEGRITY_ERROR, "Recovered output directory escaped export root")
+    for entry in result["succeeded"]:
+        path = Path(entry["formal_path"]).resolve(strict=True)
+        size = entry.get("size_bytes")
+        if (path.parent != directory or not path.is_file()
+                or (size is not None and path.stat().st_size != size)
+                or sha256_file(path) != entry["sha256"]):
+            raise ExecutionError(ERROR_RESULT_INTEGRITY_ERROR, "Recovered export failed verification")
 
 
 def _find_artifact(
@@ -163,39 +187,23 @@ def validate_materialize_result_pair(
     format_version = _validate_result_structure(result_doc, context)
     manifest_counts = _validate_manifest_structure(manifest_doc)
 
-    if manifest_counts["gif_count"] != len(result_doc.get("succeeded") or []):
+    if manifest_counts["gif_count"] != len(result_doc["succeeded"]):
         raise ExecutionError(
             ERROR_RESULT_INTEGRITY_ERROR,
             "materialize manifest gif_count does not match the result "
             "succeeded length",
         )
-    _cross_check_count(
-        manifest_counts.get("failed_count"),
-        result_doc.get("failed"),
-        "failed",
-    )
-    _cross_check_count(
-        manifest_counts.get("cancelled_count"),
-        result_doc.get("cancelled"),
-        "cancelled",
-    )
+    for label in ("failed", "cancelled"):
+        result_list = result_doc.get(label)
+        manifest_count = manifest_counts[f"{label}_count"]
+        # Older result documents may omit either list.
+        if result_list is not None and manifest_count != len(result_list):
+            raise ExecutionError(
+                ERROR_RESULT_INTEGRITY_ERROR,
+                f"materialize manifest {label}_count ({manifest_count}) does not "
+                f"match the result {label} list length ({len(result_list)})",
+            )
     return format_version
-
-
-def _cross_check_count(
-    manifest_count: Any, result_list: Any, label: str
-) -> None:
-    """Manifest count must equal the corresponding result list length."""
-    if not isinstance(manifest_count, int) or isinstance(manifest_count, bool):
-        return  # individual validation already enforced type/non-negativity
-    if not isinstance(result_list, list):
-        return  # absent legacy field; nothing to compare
-    if manifest_count != len(result_list):
-        raise ExecutionError(
-            ERROR_RESULT_INTEGRITY_ERROR,
-            f"materialize manifest {label}_count ({manifest_count}) does not "
-            f"match the result {label} list length ({len(result_list)})",
-        )
 
 
 def _validate_ref_ownership(
@@ -418,19 +426,8 @@ def _validate_manifest_structure(doc: dict[str, Any]) -> dict[str, int]:
     Returns the validated counts for cross-checking against the result
     document.
     """
-    gif_count = doc.get("gif_count")
-    if isinstance(gif_count, bool) or not isinstance(gif_count, int):
-        raise ExecutionError(
-            ERROR_RESULT_INTEGRITY_ERROR,
-            "materialize manifest gif_count must be an integer",
-        )
-    if gif_count < 0:
-        raise ExecutionError(
-            ERROR_RESULT_INTEGRITY_ERROR,
-            "materialize manifest gif_count must be non-negative",
-        )
-    counts = {"gif_count": gif_count}
-    for field in ("failed_count", "cancelled_count"):
+    counts: dict[str, int] = {}
+    for field in ("gif_count", "failed_count", "cancelled_count"):
         value = doc.get(field)
         if isinstance(value, bool) or not isinstance(value, int):
             raise ExecutionError(

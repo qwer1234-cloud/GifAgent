@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from app.task_engine.fingerprints import fingerprint_video
-from app.task_engine.models import StageName
+from app.task_engine.models import STAGE_ORDER as _STAGE_ORDER, StageName
 from app.task_engine.repository import (
     ActiveJobConflictError,
     StaleInitializationError,
@@ -32,17 +32,6 @@ from app.services.desktop_export_sync import request_background_sync
 # ---------------------------------------------------------------------------
 # Video discovery
 # ---------------------------------------------------------------------------
-
-_STAGE_ORDER: tuple[StageName, ...] = (
-    "discover",
-    "sample",
-    "vlm",
-    "refine",
-    "synthesize",
-    "rank_dedup",
-    "gif_clip",
-    "materialize",
-)
 
 _NEXT_STAGE: dict[StageName, StageName | None] = {}
 for i, name in enumerate(_STAGE_ORDER):
@@ -142,12 +131,13 @@ def initialize_job(repo: TaskRepository, job_id: str) -> list[str]:
         videos = videos[:job_limit]
 
     if not videos:
-        _set_job_status(repo, job_id, "succeeded")
-        _write_event(repo, "job.completed", {"job_id": job_id, "reason": "empty_directory", "video_count": 0})
+        if _set_job_status(repo, job_id, "succeeded"):
+            _write_event(repo, "job.completed", {"job_id": job_id, "reason": "empty_directory", "video_count": 0})
         return []
 
     # Compute cheap fingerprints during initialisation.
-    _set_job_status(repo, job_id, "running")
+    if not _set_job_status(repo, job_id, "running"):
+        return _videos_for_job(repo, job_id)
     for path in videos:
         fp = fingerprint_video(path) if os.path.isfile(path) else ""
         video = repo.add_video(job_id, path, fp)
@@ -268,8 +258,7 @@ def advance_job(repo: TaskRepository, job_id: str) -> str:
         (job_id,),
     ).fetchone()
     if cancel is not None:
-        _cancel_job(repo, job_id, cancel["command_id"])
-        return "cancelled"
+        return _cancel_job(repo, job_id, cancel["command_id"])
 
     # Check for retry command (always, even for terminal jobs — retry
     # should reset a terminal job back to running).
@@ -313,56 +302,49 @@ def advance_job(repo: TaskRepository, job_id: str) -> str:
         if v["status"] not in _TERMINAL_STATES and v["status"] in ("running", "pending", "leased"):
             _advance_video_stages(repo, v["video_id"], job_id)
 
-    # Re-aggregate AFTER advancing: _aggregate_video_status may have moved
-    # videos into a terminal state during the loop above, so the terminal
-    # check must read fresh video statuses rather than the stale snapshot.
-    videos = repo.conn.execute(
-        "SELECT video_id, status FROM task_videos WHERE job_id=? ORDER BY path ASC",
-        (job_id,),
-    ).fetchall()
-
-    all_terminal = True
-    has_failure = False
-    has_attention = False
-    for v in videos:
-        vstatus = v["status"]
-        if vstatus in _TERMINAL_STATES:
-            if vstatus == "failed":
-                has_failure = True
-            elif vstatus == "needs_attention":
-                has_attention = True
-            continue
-        all_terminal = False
-
-    # Re-read current status after advancing stages.
-    job = repo.conn.execute(
-        "SELECT status FROM task_jobs WHERE job_id=?",
-        (job_id,),
-    ).fetchone()
-    current_status = job["status"]
-
-    if all_terminal:
-        if has_attention:
+    # A second worker can cancel the job or reopen a failed video at any
+    # time. Read the fresh video states and commit the decision together.
+    _ensure_no_open_txn(repo)
+    with repo.conn:
+        repo.conn.execute("BEGIN IMMEDIATE")
+        current_status = repo.conn.execute(
+            "SELECT status FROM task_jobs WHERE job_id=?", (job_id,),
+        ).fetchone()["status"]
+        if current_status in _TERMINAL_STATES or repo.conn.execute(
+            "SELECT 1 FROM task_commands WHERE job_id=? AND kind='cancel' AND status='pending'",
+            (job_id,),
+        ).fetchone():
+            return current_status
+        statuses = {r["status"] for r in repo.conn.execute(
+            "SELECT status FROM task_videos WHERE job_id=?", (job_id,),
+        )}
+        # Only initialization can establish a legitimately empty directory.
+        if not statuses or not statuses.issubset(_TERMINAL_STATES):
+            return current_status
+        if statuses.intersection({"failed", "needs_attention"}):
             final = "needs_attention"
-        elif has_failure:
-            final = "needs_attention"
+        elif "cancelled" in statuses:
+            final = "cancelled"
         else:
             final = "succeeded"
-        _set_job_status(repo, job_id, final)
-        _write_event(repo, f"job.{final}", {"job_id": job_id})
-        return final
-
-    return current_status
+        now = _now_iso()
+        repo.conn.execute(
+            "UPDATE task_jobs SET status=?, updated_at=? WHERE job_id=?", (final, now, job_id),
+        )
+        repo.conn.execute(
+            "INSERT INTO task_events (kind, payload_json, created_at) VALUES (?,?,?)",
+            (f"job.{final}", json.dumps({"job_id": job_id}), now),
+        )
+    if final == "succeeded":
+        request_background_sync()
+    return final
 
 
 def _advance_video_stages(repo: TaskRepository, video_id: str, job_id: str) -> None:
     """Create the next stage for a video when its current stage succeeded.
 
-    Each stage creates only its immediate successor.  ``rank_dedup`` is
-    special: the worker creates per-clip ``gif_clip`` stages after
-    reading the clip manifest, so this function merely notes that
-    rank_dedup completed.  ``materialize`` is gated on all ``gif_clip``
-    stages reaching a terminal state.
+    Ranking creates one gif_clip stage per validated clip. Materialization
+    waits for the complete set to reach a terminal state.
     """
     stages = repo.conn.execute(
         "SELECT s.stage_name, s.status FROM task_stages s WHERE s.video_id=? ORDER BY s.created_at ASC",
@@ -386,48 +368,26 @@ def _advance_video_stages(repo: TaskRepository, video_id: str, job_id: str) -> N
     if last_completed is not None:
         next_stage = _NEXT_STAGE.get(last_completed)
         if next_stage is not None:
-            # For rank_dedup -> gif_clip: the worker creates per-clip
-            # gif_clip stages after reading the clip manifest.  Do NOT
-            # create a single gif_clip here.
-            if last_completed == "rank_dedup":
-                # Emit an event so the worker knows to create gif_clip stages.
-                # Also try fallback: read artifacts and create gif_clip stages
-                # if the worker hasn't done it yet.
-                _write_event(repo, "rank_dedup.completed", {
-                    "video_id": video_id, "job_id": job_id,
-                    "action": "create_gif_clip_stages",
-                })
-                try:
-                    _ensure_gif_clip_stages(repo, video_id, job_id)
-                except ValueError as exc:
-                    # P1-3: If the rank_dedup stage is already succeeded but
-                    # its manifest is permanently invalid/missing, this is a
-                    # hard error.  Aggregate the video and job to
-                    # needs_attention rather than silently passing.
-                    rank_row = repo.conn.execute(
-                        "SELECT status FROM task_stages WHERE video_id=? AND stage_name='rank_dedup'",
-                        (video_id,),
-                    ).fetchone()
-                    if rank_row and rank_row["status"] == "succeeded":
+            if last_completed in {"rank_dedup", "gif_clip"}:
+                # A legacy worker may have committed only part of the fan-out
+                # before a crash, including an already succeeded gif_clip.
+                if any(s["stage_name"] == "rank_dedup" and s["status"] == "succeeded"
+                       for s in stages):
+                    try:
+                        if not repo.ensure_clip_fanout(video_id, job_id):
+                            return
+                    except ValueError as exc:
                         _write_event(repo, "rank_dedup.manifest_error", {
-                            "video_id": video_id,
-                            "job_id": job_id,
-                            "error": str(exc),
-                            "severity": "needs_attention",
+                            "video_id": video_id, "job_id": job_id,
+                            "error": str(exc), "severity": "needs_attention",
                         })
                         repo.conn.execute(
-                            "UPDATE task_videos SET status='needs_attention', updated_at=? WHERE video_id=?",
+                            """UPDATE task_videos SET status='needs_attention', updated_at=?
+                               WHERE video_id=? AND status IN ('running','leased','pending')""",
                             (_now_iso(), video_id),
                         )
                         repo.conn.commit()
-                    else:
-                        # Manifest not yet available — retry on next advance_job call.
-                        pass
-                else:
-                    _check_create_materialize(repo, video_id, job_id)
-            elif last_completed == "gif_clip":
-                # After each gif_clip completes, check whether all
-                # gif_clip stages are terminal; if so, create materialize.
+                        return
                 _check_create_materialize(repo, video_id, job_id)
             else:
                 next_exists = repo.conn.execute(
@@ -442,98 +402,6 @@ def _advance_video_stages(repo: TaskRepository, video_id: str, job_id: str) -> N
                     })
 
     _aggregate_video_status(repo, video_id, job_id)
-
-
-def _ensure_gif_clip_stages(
-    repo: TaskRepository, video_id: str, job_id: str
-) -> None:
-    """Ensure gif_clip stages exist after rank_dedup completes.
-
-    Reads the ``rank_dedup_manifest`` artifact from ``task_artifacts``
-    (the database is the single source of truth).  Creates one gif_clip
-    stage per clip_id found.
-
-    If the manifest declares zero clips, creates a materialize stage
-    directly (no gif_clip placeholder).
-
-    Raises ValueError if the manifest is missing, unreadable, or
-    does not contain the required fields.
-    """
-    existing = repo.conn.execute(
-        "SELECT COUNT(*) FROM task_stages WHERE video_id=? AND stage_name='gif_clip'",
-        (video_id,),
-    ).fetchone()[0]
-    if existing > 0:
-        return
-
-    # Read the rank_dedup_manifest from task_artifacts (not from work_dir).
-    art_rows = repo.conn.execute(
-        """SELECT * FROM task_artifacts
-           WHERE video_id=? AND artifact_kind='rank_dedup_manifest'
-           ORDER BY created_at DESC LIMIT 1""",
-        (video_id,),
-    ).fetchall()
-
-    if not art_rows:
-        raise ValueError(
-            f"No rank_dedup_manifest artifact found for video {video_id}"
-        )
-
-    art_row = art_rows[0]
-    manifest_path = Path(art_row["path"])
-    if not manifest_path.exists():
-        raise ValueError(
-            f"rank_dedup_manifest file not found at {manifest_path} "
-            f"for video {video_id}"
-        )
-
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            manifest = json.load(f)
-    except (json.JSONDecodeError, OSError) as exc:
-        raise ValueError(
-            f"Cannot read rank_dedup_manifest at {manifest_path}: {exc}"
-        ) from exc
-
-    # Validate manifest structure.
-    from app.task_engine.artifacts import validate_rank_manifest_with_db_lineage
-
-    validate_rank_manifest_with_db_lineage(
-        repo.conn,
-        video_id,
-        manifest_path.read_bytes(),
-    )
-
-    clips = manifest.get("clips", [])
-    clip_count = manifest.get("clip_count", len(clips))
-
-    if clip_count == 0 or not clips:
-        # Zero-clip result is valid — emit an event and create
-        # materialize directly so the chain can terminate cleanly.
-        _write_event(repo, "rank_dedup.completed", {
-            "video_id": video_id, "job_id": job_id,
-            "clip_count": 0, "action": "zero_clips_materialize_direct",
-        })
-        # Create materialize directly, with input_key derived from the
-        # rank_dedup artifact identity.
-        input_key = f"from:rank_dedup:{art_row['artifact_id']}"
-        repo.ensure_stage(video_id, "materialize", input_key)
-        return
-
-    for clip in clips:
-        cid = clip.get("clip_id", "")
-        if not cid:
-            raise ValueError(
-                f"Clip in rank_dedup manifest has no clip_id: {clip}"
-            )
-        repo.ensure_stage(
-            video_id, "gif_clip", f"from:rank_dedup:clip:{cid}", clip_id=cid
-        )
-
-    _write_event(repo, "rank_dedup.completed", {
-        "video_id": video_id, "job_id": job_id,
-        "clip_count": len(clips), "action": "create_gif_clip_stages",
-    })
 
 
 def _check_create_materialize(
@@ -576,7 +444,26 @@ def _check_create_materialize(
             if gif_succeeded
             else "from:gif_clip"
         )
-        repo.ensure_stage(video_id, "materialize", input_key)
+        # A retry can reopen a clip and a cancellation can finish between
+        # the readiness check and this insert. Serialize the final check
+        # with both commands, including the first write in ensure_stage.
+        with repo.conn:
+            repo.conn.execute("BEGIN IMMEDIATE")
+            if not repo.conn.execute(
+                """SELECT 1 FROM task_videos v JOIN task_jobs j USING(job_id)
+                   WHERE v.video_id=? AND j.job_id=?
+                     AND v.status IN ('running','leased','pending')
+                     AND j.status IN ('running','leased','pending')
+                     AND NOT EXISTS (SELECT 1 FROM task_commands c WHERE c.job_id=j.job_id
+                                     AND c.kind='cancel' AND c.status='pending')
+                     AND NOT EXISTS (SELECT 1 FROM task_stages s WHERE s.video_id=v.video_id
+                                     AND (s.stage_name='materialize' OR
+                                          (s.stage_name='gif_clip' AND s.status NOT IN
+                                           ('succeeded','cancelled','failed','needs_attention'))))""",
+                (video_id, job_id),
+            ).fetchone():
+                return
+            repo.ensure_stage(video_id, "materialize", input_key)
         _write_event(repo, "stage.created", {
             "video_id": video_id, "job_id": job_id,
             "stage_name": "materialize",
@@ -592,83 +479,29 @@ def _aggregate_video_status(repo: TaskRepository, video_id: str, job_id: str) ->
       3. running / leased / retry_wait / pending
       4. succeeded  (lowest — only when ALL required stages succeeded)
 
-    A video is only ``succeeded`` when ALL gif_clip stages have succeeded
-    (or no gif_clip stages exist and all other stages succeeded).
-    Partial GIF success (some succeeded, some cancelled/failed) =
-    ``needs_attention``.
+    The final stage must exist even for a zero-clip result. A concurrent
+    commit can leave any earlier stage temporarily without its successor.
     """
-    if hasattr(repo.conn, "in_transaction") and repo.conn.in_transaction:
-        repo.conn.commit()
-
-    # --- Priority 1: failures / needs_attention ---
-    gif_clip_failures = repo.conn.execute(
-        """SELECT COUNT(*) FROM task_stages
-           WHERE video_id=? AND stage_name='gif_clip'
-             AND status IN ('failed', 'needs_attention', 'cancelled')""",
-        (video_id,),
-    ).fetchone()[0]
-
-    if gif_clip_failures > 0:
-        # Check if there are also succeeded gif_clips (partial success).
-        gif_clip_succeeded = repo.conn.execute(
-            """SELECT COUNT(*) FROM task_stages
-               WHERE video_id=? AND stage_name='gif_clip' AND status='succeeded'""",
-            (video_id,),
-        ).fetchone()[0]
+    _ensure_no_open_txn(repo)
+    # A different worker can commit the last clip after the readiness check
+    # and stop before scheduling materialization. Decide and write in one
+    # statement so the job remains resumable until publication succeeds.
+    with repo.conn:
         repo.conn.execute(
-            "UPDATE task_videos SET status='needs_attention', updated_at=? WHERE video_id=?",
-            (_now_iso(), video_id),
+            """UPDATE task_videos SET status=(
+                   SELECT CASE
+                     WHEN MAX(status IN ('failed','needs_attention')
+                              OR (stage_name='gif_clip' AND status='cancelled'))
+                       THEN 'needs_attention'
+                     WHEN MAX(status='cancelled') THEN 'cancelled'
+                     WHEN COUNT(*)=0 OR MAX(status!='succeeded') THEN 'running'
+                     WHEN NOT MAX(stage_name='materialize') THEN 'running'
+                     ELSE 'succeeded'
+                   END FROM task_stages WHERE video_id=?
+               ), updated_at=?
+               WHERE video_id=? AND job_id=? AND status IN ('pending','leased','running')""",
+            (video_id, _now_iso(), video_id, job_id),
         )
-        repo.conn.commit()
-        return
-
-    # Check for any needs_attention/failed stages (not just gif_clip).
-    attention_count = repo.conn.execute(
-        """SELECT COUNT(*) FROM task_stages
-           WHERE video_id=? AND status IN ('failed', 'needs_attention')""",
-        (video_id,),
-    ).fetchone()[0]
-    if attention_count > 0:
-        repo.conn.execute(
-            "UPDATE task_videos SET status='needs_attention', updated_at=? WHERE video_id=?",
-            (_now_iso(), video_id),
-        )
-        repo.conn.commit()
-        return
-
-    # --- Priority 2: cancelled ---
-    cancelled_count = repo.conn.execute(
-        "SELECT COUNT(*) FROM task_stages WHERE video_id=? AND status='cancelled'",
-        (video_id,),
-    ).fetchone()[0]
-    if cancelled_count > 0:
-        repo.conn.execute(
-            "UPDATE task_videos SET status='cancelled', updated_at=? WHERE video_id=?",
-            (_now_iso(), video_id),
-        )
-        repo.conn.commit()
-        return
-
-    # --- Priority 3/4: running vs succeeded ---
-    active_count = repo.conn.execute(
-        """SELECT COUNT(*) FROM task_stages
-           WHERE video_id=?
-             AND status NOT IN ('succeeded', 'failed', 'cancelled', 'needs_attention')""",
-        (video_id,),
-    ).fetchone()[0]
-
-    if active_count == 0:
-        # All stages terminal and none failed/cancelled/attention.
-        repo.conn.execute(
-            "UPDATE task_videos SET status='succeeded', updated_at=? WHERE video_id=?",
-            (_now_iso(), video_id),
-        )
-    else:
-        repo.conn.execute(
-            "UPDATE task_videos SET status='running', updated_at=? WHERE video_id=?",
-            (_now_iso(), video_id),
-        )
-    repo.conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -677,14 +510,39 @@ def _aggregate_video_status(repo: TaskRepository, video_id: str, job_id: str) ->
 # ---------------------------------------------------------------------------
 
 
-def _cancel_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
+def _cancel_job(repo: TaskRepository, job_id: str, command_id: str) -> str:
     """Cancel all non-terminal stages for a job.  Owns its own transaction."""
     _ensure_no_open_txn(repo)
     repo.conn.execute("BEGIN IMMEDIATE")
     try:
         now = _now_iso()
+        claimed = repo.conn.execute(
+            """UPDATE task_commands SET status='completed'
+               WHERE command_id=? AND job_id=? AND kind='cancel' AND status='pending'""",
+            (command_id, job_id),
+        )
+        if not claimed.rowcount:
+            status: str = repo.conn.execute(
+                "SELECT status FROM task_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()["status"]
+            repo.conn.rollback()
+            return status
+        # Cancellation has priority over queued retries, including those a
+        # different worker selected just before this transaction began.
+        superseded = repo.conn.execute(
+            """UPDATE task_commands SET status='completed'
+               WHERE job_id=? AND kind='retry' AND status='pending'""",
+            (job_id,),
+        )
+        if superseded.rowcount:
+            repo.conn.execute(
+                "INSERT INTO task_events (kind, payload_json, created_at) VALUES (?,?,?)",
+                ("job.retry_noop", json.dumps({"job_id": job_id, "reason": "cancelled",
+                                              "count": superseded.rowcount}), now),
+            )
         repo.conn.execute(
-            "UPDATE task_stages SET status='cancelled', updated_at=? WHERE video_id IN "
+            "UPDATE task_stages SET status='cancelled', lease_owner=NULL, "
+            "lease_expires_at=NULL, updated_at=? WHERE video_id IN "
             "(SELECT video_id FROM task_videos WHERE job_id=?) AND status NOT IN ('succeeded','failed','cancelled','needs_attention')",
             (now, job_id),
         )
@@ -693,12 +551,12 @@ def _cancel_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
             (now, job_id),
         )
         repo.conn.execute("UPDATE task_jobs SET status='cancelled', updated_at=? WHERE job_id=?", (now, job_id))
-        repo.conn.execute("UPDATE task_commands SET status='completed' WHERE command_id=?", (command_id,))
         repo.conn.execute(
             "INSERT INTO task_events (kind, payload_json, created_at) VALUES (?,?,?)",
             ("job.cancelled", json.dumps({"job_id": job_id}), now),
         )
         repo.conn.commit()
+        return "cancelled"
     except Exception:
         repo.conn.rollback()
         raise
@@ -732,6 +590,22 @@ def _retry_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
             conn.rollback()
             raise ValueError(f"Job not found: {job_id}")
 
+        if not conn.execute(
+            """SELECT 1 FROM task_commands
+               WHERE command_id=? AND job_id=? AND kind='retry' AND status='pending'""",
+            (command_id, job_id),
+        ).fetchone():
+            conn.rollback()
+            return
+        cancel = conn.execute(
+            "SELECT command_id FROM task_commands WHERE job_id=? AND kind='cancel' AND status='pending'",
+            (job_id,),
+        ).fetchone()
+        if cancel is not None:
+            conn.rollback()
+            _cancel_job(repo, job_id, cancel["command_id"])
+            return
+
         # Shared cross-entry overlap guard for reactivation.
         config = json.loads(row["config_json"]) if row["config_json"] else {}
         video_paths = tuple(config.get("video_paths") or ())
@@ -739,7 +613,7 @@ def _retry_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
             repo.assert_no_active_overlap(
                 row["directory"], video_paths, exclude_job_id=job_id
             )
-        except ActiveJobConflictError:
+        except ActiveJobConflictError as exc:
             conn.execute(
                 "UPDATE task_commands SET status='failed' WHERE command_id=?",
                 (command_id,),
@@ -752,7 +626,9 @@ def _retry_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
                     json.dumps(
                         {
                             "job_id": job_id,
-                            "reason": "overlapping active job blocks retry",
+                            "reason": "overlapping job blocks retry",
+                            "existing_job_id": exc.existing_job_id,
+                            "existing_job_status": exc.existing_job_status,
                         }
                     ),
                     now,
@@ -792,7 +668,7 @@ def _retry_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
             r["video_id"]
             for r in conn.execute(
                 """SELECT DISTINCT video_id FROM task_stages
-                   WHERE video_id IN (SELECT video_id FROM task_videos WHERE job_id=?)
+                   WHERE video_id IN (SELECT video_id FROM task_videos WHERE job_id=? AND status!='cancelled')
                      AND status IN ('failed','needs_attention')""",
                 (job_id,),
             ).fetchall()
@@ -801,7 +677,8 @@ def _retry_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
         stage_cursor = conn.execute(
             "UPDATE task_stages SET status='pending', lease_owner=NULL, lease_expires_at=NULL, "
             "attempt_count=0, last_error_json=NULL, updated_at=? WHERE video_id IN "
-            "(SELECT video_id FROM task_videos WHERE job_id=?) AND status IN ('failed','needs_attention')",
+            "(SELECT video_id FROM task_videos WHERE job_id=? AND status!='cancelled') "
+            "AND status IN ('failed','needs_attention')",
             (now, job_id),
         )
         stage_resets = stage_cursor.rowcount
@@ -859,8 +736,9 @@ def _retry_job(repo: TaskRepository, job_id: str, command_id: str) -> None:
                 ),
             )
 
-        if stage_resets == 0 and video_resets == 0 and row["status"] == "succeeded":
-            # Duplicate retry command: leave the successful job untouched.
+        if stage_resets == 0 and video_resets == 0 and row["status"] in ("succeeded", "cancelled"):
+            # Retry only failed work. It cannot resurrect a cancelled job
+            # with no eligible failures, even after a worker restart.
             conn.execute(
                 "UPDATE task_commands SET status='completed' WHERE command_id=?",
                 (command_id,),
@@ -961,22 +839,22 @@ def _record_job_integrity_error(repo: TaskRepository, job_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _set_job_status(repo: TaskRepository, job_id: str, status: str) -> None:
+def _set_job_status(repo: TaskRepository, job_id: str, status: str) -> bool:
+    """Claim a legacy initialization only while it is still pending."""
     _ensure_no_open_txn(repo)
-    old = repo.conn.execute(
-        "SELECT status FROM task_jobs WHERE job_id=?", (job_id,)
-    ).fetchone()
-    old_status = old["status"] if old else None
-    repo.conn.execute(
-        "UPDATE task_jobs SET status=?, updated_at=? WHERE job_id=?",
+    updated = repo.conn.execute(
+        """UPDATE task_jobs SET status=?, updated_at=? WHERE job_id=? AND status='pending'
+           AND NOT EXISTS (SELECT 1 FROM task_commands WHERE job_id=task_jobs.job_id
+                           AND kind='cancel' AND status='pending')""",
         (status, _now_iso(), job_id),
     )
     repo.conn.commit()
-    if status == "succeeded" and old_status != "succeeded":
+    if status == "succeeded" and updated.rowcount:
         # Schedule one full desktop export reconciliation exactly on the
         # first transition to ``succeeded``.  Sync failures are isolated in
         # the background scheduler and never change job results.
         request_background_sync()
+    return bool(updated.rowcount)
 
 
 def _write_event(repo: TaskRepository, kind: str, payload: dict[str, Any]) -> None:
@@ -987,7 +865,7 @@ def _write_event(repo: TaskRepository, kind: str, payload: dict[str, Any]) -> No
 
 def _ensure_no_open_txn(repo: TaskRepository) -> None:
     """Close any pending implicit transaction if one exists."""
-    if hasattr(repo.conn, "in_transaction") and repo.conn.in_transaction:
+    if repo.conn.in_transaction:
         repo.conn.commit()
 
 

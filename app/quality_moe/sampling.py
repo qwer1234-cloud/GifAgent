@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import math
+import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
+import time
 from types import MappingProxyType
 from typing import Mapping
 
@@ -143,8 +144,8 @@ def sample_clip_frames(
     The generated timestamps are validated before and after frame decoding, so a
     caller cannot accidentally submit frames outside its exact candidate range.
 
-    ``backend="ffmpeg"`` (default) uses accurate ``-ss`` after ``-i`` so a
-    4K keyframe miss cannot report a PTS outside a 2s window.
+    ``backend="ffmpeg"`` (default) seeks to the candidate and samples the
+    same output frame ordinals as an FFmpeg image sequence of that window.
     ``backend="opencv"`` is the historical seek path, kept for unit tests
     that inject a fake ``VideoCapture``.
     """
@@ -188,6 +189,79 @@ def _format_window_timestamp(value: float) -> str:
     return str(numeric)
 
 
+def _sample_indexes(window_frames: int, sample_count: int) -> list[int]:
+    return [round(index * (window_frames - 1) / (sample_count - 1)) for index in range(sample_count)]
+
+
+def _candidate_filter(duration: str, sample_count: int) -> str:
+    # Estimate the last output ordinal from the cadence observed since the
+    # seek. Image2 rounds the first timestamp to its output time base. This
+    # estimate only proposes JPEGs; the actual image2 frame IDs decide which
+    # pixels can be returned. Include one extra neighbour on either side:
+    # small PTS jitter can move the estimate across an integer mid-window.
+    intervals = sample_count - 1
+    cadence = "st(0,(t-start_t)/n)"
+    last = f"st(1,max(1,ceil({duration}/ld(0)-0.000001)-round(start_t/ld(0))-1))"
+    nearest = f"clip(round(n*{intervals}/ld(1)),0,{intervals})*ld(1)/{intervals}"
+    select = f"if(eq(n,0),1,{cadence};{last};lte(abs(n-({nearest})),1.500001))"
+    return f"trim=end={duration},select='{select}',scale={_MAX_LONGEST_SIDE}:-1"
+
+
+def _window_jpegs(
+    path: Path, directory: Path, start_ts: float, duration: float, sample_count: int, timeout: float,
+) -> tuple[int, list[Path]]:
+    """Return the original window count and only the JPEGs needed for scoring."""
+    deadline = time.monotonic() + timeout
+    duration_arg = _format_window_timestamp(duration)
+    source = ["ffmpeg", "-loglevel", "error", "-y", "-ss", _format_window_timestamp(start_ts), "-i", str(path)]
+    jpeg_options = ["-an", "-sn", "-q:v", "3"]
+    reference_ids = directory / "window_ids.txt"
+    selected_ids = directory / "sample_ids.txt"
+    stats = ["-stats_enc_pre_fmt", "{ni}", "-stats_enc_pre"]
+
+    # Both outputs share one decoder. The first uses image2's original
+    # timestamp sync (including duplicate/dropped frames) but wraps frame
+    # references and discards them without scaling or JPEG compression.
+    # {ni} identifies the decoded input frame on both outputs.
+    completed = subprocess.run([
+        *source, "-t", duration_arg, "-an", "-sn", "-c:v", "wrapped_avframe",
+        *stats, str(reference_ids), "-f", "image2", "-update", "1", os.devnull,
+        "-vf", _candidate_filter(duration_arg, sample_count), "-fps_mode", "passthrough",
+        *jpeg_options, *stats, str(selected_ids), str(directory / "sample_%06d.jpg"),
+    ], capture_output=True, timeout=timeout)
+    if completed.returncode == 0 and not completed.stderr and reference_ids.is_file() and selected_ids.is_file():
+        try:
+            sequence = [int(value) for value in reference_ids.read_text("ascii").splitlines()]
+            selected = [int(value) for value in selected_ids.read_text("ascii").splitlines()]
+        except (ValueError, OSError):
+            pass
+        else:
+            if len(sequence) < sample_count:
+                return len(sequence), []
+            images = sorted(directory.glob("sample_*.jpg"))
+            if len(set(selected)) == len(selected) == len(images):
+                by_id = dict(zip(selected, images))
+                needed = [sequence[index] for index in _sample_indexes(len(sequence), sample_count)]
+                if all(frame_id >= 0 and frame_id in by_id for frame_id in needed):
+                    return len(sequence), [by_id[frame_id] for frame_id in needed]
+
+    # Unusual cadence, EOF, or an FFmpeg without usable input frame IDs.
+    # Reproduce the full original sequence before choosing exact ordinals.
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return 0, []
+    completed = subprocess.run([
+        *source, "-t", duration_arg, "-vf", f"scale={_MAX_LONGEST_SIDE}:-1",
+        *jpeg_options, str(directory / "frame_%06d.jpg"),
+    ], capture_output=True, timeout=remaining)
+    if completed.returncode != 0:
+        return 0, []
+    files = sorted(directory.glob("frame_*.jpg"))
+    if len(files) < sample_count:
+        return len(files), []
+    return len(files), [files[index] for index in _sample_indexes(len(files), sample_count)]
+
+
 def _sample_via_ffmpeg(
     path: Path,
     video_path: str | Path,
@@ -196,58 +270,25 @@ def _sample_via_ffmpeg(
     candidate_id: str,
     timestamps: tuple[float, ...],
 ) -> SampledClip:
-    # One window decode beats six independent seeks through a 4K file.
-    # ``-ss`` stays before ``-i`` so a late window does not decode from t=0.
     duration = end_ts - start_ts
-    tmp = tempfile.mkdtemp(prefix="quality_sample_")
-    pattern = str(Path(tmp) / "frame_%06d.jpg")
-    command = [
-        "ffmpeg", "-y",
-        # Seek first so a late 4K window does not decode from t=0.
-        "-ss", _format_window_timestamp(start_ts),
-        "-i", str(path),
-        "-t", _format_window_timestamp(duration),
-        "-vf", f"scale={_MAX_LONGEST_SIDE}:-1",
-        "-an", "-sn",
-        "-q:v", "3",
-        pattern,
-    ]
     timeout_s = max(60.0, duration * 8.0 + 30.0)
-    try:
+    with tempfile.TemporaryDirectory(prefix="quality_sample_", ignore_cleanup_errors=True) as tmp:
         try:
-            completed = subprocess.run(
-                command, capture_output=True, timeout=timeout_s,
-            )
-        except subprocess.TimeoutExpired:
-            return _unavailable(
-                candidate_id=candidate_id, video_path=video_path,
-                start_ts=start_ts, end_ts=end_ts, code="frame_decode_failed",
+            window_frames, files = _window_jpegs(
+                path, Path(tmp), start_ts, duration, len(timestamps), timeout_s,
             )
         except Exception:
+            window_frames, files = 0, []
+        if not files:
             return _unavailable(
                 candidate_id=candidate_id, video_path=video_path,
                 start_ts=start_ts, end_ts=end_ts, code="frame_decode_failed",
             )
-        if getattr(completed, "returncode", 1) != 0:
-            return _unavailable(
-                candidate_id=candidate_id, video_path=video_path,
-                start_ts=start_ts, end_ts=end_ts, code="frame_decode_failed",
-            )
-        files = sorted(Path(tmp).glob("frame_*.jpg"))
-        if len(files) < len(timestamps):
-            return _unavailable(
-                candidate_id=candidate_id, video_path=video_path,
-                start_ts=start_ts, end_ts=end_ts, code="frame_decode_failed",
-            )
-        last = len(files) - 1
-        indexes = [
-            round(index * last / (len(timestamps) - 1))
-            for index in range(len(timestamps))
-        ]
+        last = window_frames - 1
         frames: list[np.ndarray] = []
         chosen_ts: list[float] = []
-        for index in indexes:
-            image = cv2.imread(str(files[index]), cv2.IMREAD_COLOR)
+        for index, file in zip(_sample_indexes(window_frames, len(timestamps)), files, strict=True):
+            image = cv2.imread(str(file), cv2.IMREAD_COLOR)
             if image is None:
                 return _unavailable(
                     candidate_id=candidate_id, video_path=video_path,
@@ -268,11 +309,9 @@ def _sample_via_ffmpeg(
                 "code": "sampled",
                 "sample_count": len(frames),
                 "backend": "ffmpeg",
-                "window_frames": len(files),
+                "window_frames": window_frames,
             },
         )
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _sample_via_opencv(

@@ -13,6 +13,11 @@ StageName = Literal[
     "rank_dedup", "gif_clip", "materialize",
 ]
 
+STAGE_ORDER: tuple[StageName, ...] = (
+    "discover", "sample", "vlm", "refine", "synthesize",
+    "rank_dedup", "gif_clip", "materialize",
+)
+
 
 @dataclass(frozen=True)
 class ArtifactRef:

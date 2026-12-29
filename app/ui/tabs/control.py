@@ -12,16 +12,35 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Collection
 from pathlib import Path
+from typing import Any
 
 import gradio as gr
 
 from app.ui.api_client import GifAgentApiClient
+from app.ui.batch_process import (
+    is_batch_command_line as is_batch_command_line,
+    read_process_command_line as _read_process_command_line,
+    summarize_checkpoint_status as summarize_checkpoint_status,
+)
 
 PID_FILE = "data/batch_pid.txt"
 CHECKPOINT_FILE = "data/batch_checkpoint.json"
 
 _ACTIVE_STATUSES = frozenset({"pending", "running", "leased", "retry_wait"})
+
+
+def _create_error_message(result: dict) -> str:
+    detail = result.get("detail")
+    if isinstance(detail, dict) and (job_id := detail.get("existing_job_id")):
+        status = detail.get("existing_job_status")
+        if status == "needs_attention":
+            return (f"Job {job_id} needs attention and still reserves these videos. "
+                    "Select it and use Retry Selected to continue, or Cancel Selected "
+                    "and wait for Cancelled before starting a new job.")
+        return f"An overlapping job already exists: {job_id}" + (f" ({status})" if status else "")
+    return f"Error: {result['error']}"
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +99,7 @@ def _legacy_read_status() -> dict:
                 )
                 status["failed"] = int(run.get("failed", 0))
                 status["total"] = int(run.get("planned", 0))
-                status["current_video"] = run.get("current_video", "") or ""
+                status["current_video"] = run.get("current_video") or ""
             else:
                 completed = 0
                 for info in cp.get("completed", {}).values():
@@ -155,6 +174,18 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
                 value=".mp4,.mkv,.avi,.mov,.webm,.ts",
                 placeholder=".mp4,.mkv,.avi,.mov,.webm,.ts",
             )
+        sampling_mode = gr.Radio(
+            choices=[("定时采样", "timed"), ("定时采样 + Lighthouse（取并集）", "lighthouse_union")],
+            value="lighthouse_union",
+            label="采样方式",
+            info="定时采样按配置间隔覆盖全片。并集模式最多共用 24 个基础点，再分别补最多 6 个定时点和 6 个 Lighthouse 点。",
+        )
+        ranking_mode = gr.Radio(
+            choices=[("基础排序", "base"), ("按我的收藏重排", "favorite_similarity")],
+            value="base",
+            label="导出排序",
+            info="候选窗口确定后，按 70% 基础排序和 30% 收藏相似度选择优先导出的片段。收藏需来自至少 3 部其他视频。",
+        )
         with gr.Row():
             start_btn = gr.Button("Start", variant="primary")
             cancel_btn = gr.Button("Cancel Selected", variant="stop")
@@ -181,11 +212,9 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
 
     # ---- Internal helpers ---------------------------------------------------
 
-    def _format_jobs(jobs: list | dict) -> list[list]:
+    def _format_jobs(jobs: Collection[dict[str, Any]]) -> list[list[str]]:
         """Convert job dicts into rows for the Dataframe."""
-        if not jobs or (isinstance(jobs, dict) and "error" in jobs):
-            return []
-        rows: list[list] = []
+        rows: list[list[str]] = []
         for job in jobs:
             rows.append(
                 [
@@ -200,10 +229,8 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
             )
         return rows
 
-    def _build_summary(jobs: list | dict) -> str:
+    def _build_summary(jobs: Collection[dict[str, Any]]) -> str:
         """Build a one-line status summary string."""
-        if isinstance(jobs, dict) and "error" in jobs:
-            return f"API unavailable — {jobs.get('error', 'unknown error')}"
         total = len(jobs)
         active = sum(1 for j in jobs if j.get("status") in _ACTIVE_STATUSES)
         succeeded = sum(1 for j in jobs if j.get("status") == "succeeded")
@@ -219,23 +246,38 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
     def _format_events(events: list | dict) -> str:
         """Convert events to a readable log string (most recent last)."""
         if isinstance(events, dict) and "error" in events:
-            return f"Events unavailable: {events.get('error', '')}"
+            return f"Events unavailable: {events['error']}"
         lines: list[str] = []
         for ev in events if isinstance(events, list) else []:
             kind = ev.get("kind", "?")
             ts = str(ev.get("created_at", ""))[:19]
-            lines.append(f"[{ts}] {kind}")
+            payload = ev.get("payload") or {}
+            job_id = str(payload.get("job_id", ""))[:12]
+            line = f"[{ts}] {kind} {job_id}".rstrip()
+            if kind == "job.retry_conflict":
+                blocker = payload.get("existing_job_id", "")
+                status = payload.get("existing_job_status", "")
+                line += " — " + " ".join(filter(None, [payload.get("reason", "Retry blocked"), blocker, status]))
+            ranking = payload.get("favorite_ranking")
+            if kind == "rank_dedup.completed" and isinstance(ranking, dict):
+                count = ranking.get("candidate_count", 0)
+                if ranking.get("status") == "applied":
+                    line += f" · 已按收藏重排（{count} 个候选）"
+                elif ranking.get("status") == "fallback":
+                    reason = " ".join(str(ranking.get("reason") or "未知原因").split())
+                    line += f" · 已使用基础排序（{count} 个候选，{reason}）"
+            lines.append(line)
         return "\n".join(lines[-50:])  # keep last 50 lines
 
-    def _try_legacy() -> tuple[list[list], str, str]:
+    def _try_legacy() -> tuple[list[list[str]], str, str]:
         """Fallback: read legacy PID/checkpoint files when API is down."""
         s = _legacy_read_status()
         rows = [
             [
-                s.get("pid") and f"PID-{s['pid']}" or "",
+                f"PID-{s['pid']}" if s["pid"] else "",
                 "legacy",
-                "running" if s.get("running") else "stopped",
-                str(s.get("completed", 0)),
+                "running" if s["running"] else "stopped",
+                str(s["completed"]),
                 "",
                 "",
                 "",
@@ -251,10 +293,10 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
 
     # ---- Refresh all --------------------------------------------------------
 
-    def _refresh_all():
+    def _refresh_all() -> tuple[list[list[str]], str, str, Collection[dict[str, Any]]]:
         """Fetch latest jobs + events from the API (with legacy fallback)."""
         jobs = client.list_tasks()
-        events = client.task_events(after_id=0)
+        events = client.task_events(latest=True)
 
         # If API is unreachable, fall back to legacy file reads
         if isinstance(jobs, dict) and "error" in jobs:
@@ -267,37 +309,25 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
 
     # ---- Action handlers ----------------------------------------------------
 
-    def _do_create(directory: str, limit: int, extensions: str):
+    def _do_create(directory: str, limit: int, extensions: str, mode: str, ranking: str):
         """Create a new task and refresh the display."""
         if not directory or not directory.strip():
             return "Error: Directory is required", *_try_legacy(), []
 
         limit = int(limit) if limit is not None else 0
 
-        result = client.create_task(directory.strip(), limit, extensions)
+        result = client.create_task(
+            directory.strip(), limit, extensions, sampling_mode=mode, ranking_mode=ranking,
+        )
         if isinstance(result, dict) and "error" in result:
-            if "existing_job_id" in str(result.get("detail", {})):
-                eid = result["detail"].get("existing_job_id", "?")
-                msg = f"Active job already exists: {eid}"
-            else:
-                msg = f"Error: {result['error']}"
+            msg = _create_error_message(result)
         else:
             msg = (
                 f"Created job {str(result.get('job_id', ''))[:12]} for "
-                f"{directory} (limit={limit}, ext={extensions!r})"
+                f"{directory} (limit={limit}, ext={extensions!r}, sampling={mode}, ranking={ranking})"
             )
 
-        # Refresh after action
-        jobs = client.list_tasks()
-        events = client.task_events(after_id=0)
-        if isinstance(jobs, dict) and "error" in jobs:
-            fallback_rows, fallback_summary, fallback_log = _try_legacy()
-            return msg, fallback_rows, fallback_summary, fallback_log, []
-
-        rows = _format_jobs(jobs)
-        summary = _build_summary(jobs)
-        event_text = _format_events(events)
-        return msg, rows, summary, event_text, jobs
+        return msg, *_refresh_all()
 
     def _do_cancel(job_id: str):
         """Cancel the selected job and refresh."""
@@ -308,18 +338,9 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
         if isinstance(result, dict) and "error" in result:
             msg = f"Cancel error: {result['error']}"
         else:
-            msg = f"Cancelled job {job_id.strip()[:12]}"
+            msg = f"Cancellation requested for job {job_id.strip()[:12]}"
 
-        jobs = client.list_tasks()
-        events = client.task_events(after_id=0)
-        if isinstance(jobs, dict) and "error" in jobs:
-            fallback_rows, fallback_summary, fallback_log = _try_legacy()
-            return msg, fallback_rows, fallback_summary, fallback_log, []
-
-        rows = _format_jobs(jobs)
-        summary = _build_summary(jobs)
-        event_text = _format_events(events)
-        return msg, rows, summary, event_text, jobs
+        return msg, *_refresh_all()
 
     def _do_retry(job_id: str):
         """Retry the selected job and refresh."""
@@ -332,16 +353,7 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
         else:
             msg = f"Retry requested for job {job_id.strip()[:12]}"
 
-        jobs = client.list_tasks()
-        events = client.task_events(after_id=0)
-        if isinstance(jobs, dict) and "error" in jobs:
-            fallback_rows, fallback_summary, fallback_log = _try_legacy()
-            return msg, fallback_rows, fallback_summary, fallback_log, []
-
-        rows = _format_jobs(jobs)
-        summary = _build_summary(jobs)
-        event_text = _format_events(events)
-        return msg, rows, summary, event_text, jobs
+        return msg, *_refresh_all()
 
     def _select_job(evt: gr.SelectData, jobs: list):
         """Handle row selection in the job table."""
@@ -369,7 +381,7 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
 
     start_btn.click(
         fn=_do_create,
-        inputs=[dir_input, limit_input, ext_input],
+        inputs=[dir_input, limit_input, ext_input, sampling_mode, ranking_mode],
         outputs=[control_output, *refresh_outputs],
     )
 
@@ -398,6 +410,8 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
         "dir_input": dir_input,
         "limit_input": limit_input,
         "ext_input": ext_input,
+        "sampling_mode": sampling_mode,
+        "ranking_mode": ranking_mode,
         "start_btn": start_btn,
         "cancel_btn": cancel_btn,
         "retry_btn": retry_btn,
@@ -415,84 +429,8 @@ def build_control_tab(client: GifAgentApiClient) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def summarize_checkpoint_status(cp: dict) -> dict:
-    """Summarize checkpoint data into a flat status dict."""
-    run = cp.get("last_run")
-    if isinstance(run, dict):
-        completed = sum(
-            int(run.get(field, 0) or 0)
-            for field in (
-                "succeeded",
-                "dedup_skipped",
-                "skipped_reusable",
-                "skipped_limit",
-            )
-        )
-        failed = int(run.get("failed", 0) or 0)
-        processed = int(run.get("processed", 0) or 0)
-        planned = int(run.get("planned", 0) or 0)
-        return {
-            "completed": completed,
-            "failed": failed,
-            "total": max(planned, processed, completed + failed),
-            "current_video": run.get("current_video", "") or "",
-        }
-
-    completed = 0
-    for info in cp.get("completed", {}).values():
-        item_status = info.get("status") if isinstance(info, dict) else None
-        if item_status in {"ok", "dedup_skipped"}:
-            completed += 1
-    return {
-        "completed": completed,
-        "failed": 0,
-        "total": completed,
-        "current_video": "",
-    }
-
-
-def is_batch_command_line(command_line: str | None) -> bool:
-    if not command_line:
-        return False
-    normalized = command_line.replace("\\", "/").lower()
-    return "test_video_batch.py" in normalized
-
-
 def get_process_command_line(pid: int) -> str | None:
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
-        return None
-
-    try:
-        if os.name == "nt":
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            result = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                creationflags=flags,
-            )
-        else:
-            result = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "args="],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-    except Exception:
-        return None
-
-    if result.returncode != 0:
-        return None
-    return result.stdout.strip() or None
+    return _read_process_command_line(pid, platform=os.name, process=subprocess)
 
 
 def is_batch_process(pid: int) -> bool:

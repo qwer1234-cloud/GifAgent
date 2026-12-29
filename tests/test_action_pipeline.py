@@ -641,6 +641,8 @@ def test_action_disabled_preserves_transition_fanout_and_rescores_only_missing_c
     assert all("action_boundary_mode" not in candidate for candidate in result.clips)
     assert result.transition_metrics["split"] == 1
     assert result.action_metrics["cv"] == 0
+    assert result.action_metrics["rescore"]["attempted"] == 1
+    assert result.action_metrics["rescore"]["succeeded"] == 1
 
 
 def test_action_disabled_guards_the_legacy_biased_export_window(monkeypatch):
@@ -855,6 +857,42 @@ def test_child_rescore_failure_discards_only_that_child(monkeypatch):
     assert len(rescored) == 1
     assert len(result.clips) == 1
     assert result.clips[0]["best_frame_ts"] == 11.0
+    assert result.action_metrics["rescore"]["rejected"] == 1
+
+
+@pytest.mark.parametrize("bad", [None, False, "bad", math.nan, math.inf, -0.1, 1.1])
+def test_invalid_normalized_rescore_drops_only_missing_child(monkeypatch, bad):
+    monkeypatch.setattr(
+        action_pipeline, "guard_candidate_window",
+        lambda *a, **k: _guard((10.0, 13.0), (13.5, 16.0), action="split"),
+    )
+    result = _run(
+        config={**ACTION_PIPELINE_CFG, "action_guard_enabled": False},
+        scored_frames=[_frame(11.0)], frame_scorer=lambda *a: {"gif_worthiness": bad},
+    )
+    assert [clip["best_frame_ts"] for clip in result.clips] == [11.0]
+    counters = result.action_metrics["rescore"]
+    assert counters["invalid_score"] == counters["attempted"] == 1
+    assert counters["succeeded"] == counters["service_failed"] == 0
+
+
+def test_rescore_exception_keeps_action_sibling(monkeypatch):
+    monkeypatch.setattr(
+        action_pipeline, "guard_candidate_window",
+        lambda *a, **k: _guard((10.0, 13.0), (13.5, 16.5), action="split"),
+    )
+    monkeypatch.setattr(
+        action_pipeline, "analyze_action_motion",
+        lambda evidence, safe_start_s, safe_end_s, anchor_ts_s, config:
+        _analysis(safe_start_s + 0.2, anchor_ts_s, safe_end_s - 0.2),
+    )
+
+    def unavailable(*args):
+        raise TimeoutError("offline")
+
+    result = _run(clip=_clip(end_s=16.5), scored_frames=[_frame(11.0)], frame_scorer=unavailable)
+    assert [clip["best_frame_ts"] for clip in result.clips] == [11.0]
+    assert result.action_metrics["rescore"]["service_failed"] == 1
 
 
 def test_per_segment_action_failure_falls_back_without_losing_siblings(monkeypatch):

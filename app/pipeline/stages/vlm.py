@@ -15,7 +15,7 @@ from app.pipeline.scoring import (
     _score_vlm_frame,
     frame_passes_keep_gate,
 )
-from app.pipeline.stage_io import _make_artifact, _read_upstream_manifest, _save_manifest
+from app.pipeline.stage_manifests import _make_artifact, _read_upstream_manifest, _save_manifest
 from app.pipeline.vlm_runtime import (
     _materialize_vlm_runtime,
     _resolve_vlm_runtime,
@@ -40,6 +40,7 @@ def _stage_vlm(frames_dir: str, work_dir: str, cfg: dict, inputs: dict, config_d
     """
     sample_manifest = _read_upstream_manifest(inputs, "sample_manifest", "vlm")
     frame_entries = sample_manifest.get("frame_entries", [])
+    sampling_arms = sample_manifest.get("sampling_arms")
 
     # P1-3: Cross-reference sample_frames resolver entries by artifact_id.
     sample_frames_refs = inputs.get("sample_frames", [])
@@ -228,6 +229,10 @@ def _stage_vlm(frames_dir: str, work_dir: str, cfg: dict, inputs: dict, config_d
                 scored.append(item.payload)
         else:
             failed_count += 1
+            if sampling_arms is not None:
+                raise RuntimeError(
+                    f"Lighthouse union VLM scoring failed at {item.frame['timestamp']}s: {item.error}"
+                )
 
     # P0: ALL frames failed and there were frames to analyze -> stage MUST
     # fail (never produce a false zero-clip success from a service outage).
@@ -264,6 +269,8 @@ def _stage_vlm(frames_dir: str, work_dir: str, cfg: dict, inputs: dict, config_d
         ],
         "output_key": "vlm",
     }
+    if sampling_arms is not None:
+        manifest.update(frames=scored, sampling_arms=sampling_arms)
     manifest_path = _save_manifest(work_dir, "vlm", manifest)
 
     return {

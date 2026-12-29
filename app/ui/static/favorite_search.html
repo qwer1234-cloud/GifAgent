@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>收藏找片段 · GifAgent</title>
+<style>
+:root { color-scheme: dark; --bg:#101318; --panel:#1a2028; --line:#36414c; --text:#eef3f5; --soft:#acb9c3; --accent:#abe7ca; }
+* { box-sizing:border-box; }
+[hidden] { display:none!important; }
+body { margin:0; color:var(--text); background:var(--bg); font:15px/1.5 system-ui,"Microsoft YaHei",sans-serif; }
+main { max-width:1280px; margin:auto; padding:24px clamp(12px,3vw,40px) 52px; }
+header,.row,.section-head,.pager,.quality-bar { display:flex; align-items:center; gap:10px; }
+header { justify-content:space-between; margin-bottom:18px; }
+h1,h2,h3,p { margin:0; }
+h1 { font-size:clamp(26px,4vw,36px); } h2 { font-size:20px; } h3 { font-size:16px; }
+header a,.action-link { color:var(--accent); text-decoration:underline; text-underline-offset:3px; }
+.setup { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:16px; align-items:start; }
+.panel { min-width:0; border:1px solid var(--line); border-radius:12px; padding:clamp(14px,2vw,22px); background:var(--panel); }
+.section-head { justify-content:space-between; margin-bottom:12px; }
+.row input { flex:1; min-width:0; }
+label,input,button,progress { font:inherit; }
+input[type=search],input[type=text],input[type=number],button,.action-link {
+  border:1px solid var(--line); border-radius:7px; background:#121820; color:var(--text); padding:8px 11px;
+}
+button,.action-link { cursor:pointer; }
+button:disabled { cursor:default; opacity:.45; }
+button:focus-visible,a:focus-visible,input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+button.primary { color:#10271e; background:var(--accent); border-color:var(--accent); font-weight:650; }
+.muted,small,.notice { color:var(--soft); }
+.notice { min-height:1.5em; margin-top:8px; overflow-wrap:anywhere; }
+.notice.error { color:#ffabab; }
+.favorites { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:7px; margin:12px 0; }
+.favorite { display:flex; flex-direction:column; align-items:stretch; gap:5px; padding:6px; text-align:left; min-width:0; }
+.favorite[aria-pressed=true] { outline:2px solid var(--accent); outline-offset:-1px; background:#233b35; }
+.favorite img { width:100%; aspect-ratio:16/8; object-fit:contain; background:#0a0d10; border-radius:3px; }
+.favorite span,.favorite small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.favorite small { font-size:11px; } .favorite span { font-size:13px; }
+.pager { justify-content:flex-end; } .pager .notice { margin:0 auto 0 0; }
+.selected { display:flex; gap:12px; align-items:center; margin-bottom:16px; min-height:60px; }
+.selected img { width:40%; height:125px; object-fit:contain; background:#0a0d10; border-radius:6px; }
+.selected div { min-width:0; } .selected strong,.selected small { display:block; overflow-wrap:anywhere; }
+form label.field { display:block; margin:12px 0 5px; }
+.run-row { margin-top:12px; gap:12px; flex-wrap:wrap; } .run-row input { flex:0 0 74px; }
+progress { width:100%; height:10px; accent-color:var(--accent); }
+#results { margin-top:16px; }
+.quality-bar { margin:14px 0 8px; flex-wrap:wrap; }
+.scroll { overflow-x:auto; }
+table { border-collapse:collapse; width:100%; text-align:left; font-size:14px; }
+th,td { padding:10px 7px; border-bottom:1px solid var(--line); vertical-align:middle; }
+th { color:var(--soft); font-weight:500; }
+.time,.score,.actions { white-space:nowrap; } .time,.score { font-variant-numeric:tabular-nums; }
+td.origin { max-width:200px; overflow-wrap:anywhere; } td.report { max-width:300px; overflow-wrap:anywhere; }
+.actions button,.action-link { display:inline-block; padding:5px 8px; font-size:13px; }
+.actions a { margin-left:6px; color:var(--accent); text-decoration:none; }
+dialog { width:min(90vw,830px); color:var(--text); background:var(--panel); border:1px solid var(--line);
+  border-radius:12px; padding:16px; } dialog::backdrop { background:#000b; }
+dialog video { width:100%; max-height:68vh; background:#080b0f; }
+@media(max-width:800px) { .setup { grid-template-columns:minmax(0,1fr); } .favorites { grid-template-columns:repeat(4,minmax(0,1fr)); } }
+@media(max-width:500px) { .favorites { grid-template-columns:repeat(3,minmax(0,1fr)); } th,td { padding:8px 5px; } }
+</style>
+</head>
+<body><main>
+<header><h1>收藏找片段</h1><a id="back" hidden>返回工作台</a></header>
+<div class="setup">
+  <section class="panel" aria-labelledby="favorites-title">
+    <div class="section-head"><h2 id="favorites-title">选择参考收藏</h2></div>
+    <form id="filter-form" class="row">
+      <input type="search" id="filter" aria-label="筛选收藏" placeholder="按收藏名或来源筛选" maxlength="300">
+      <button type="submit">筛选</button>
+    </form>
+    <div id="favorites" class="favorites" aria-label="收藏列表"></div>
+    <div class="pager"><span id="list-status" class="notice" role="status"></span>
+      <button id="previous" type="button" disabled>上一页</button>
+      <button id="next" type="button" disabled>下一页</button>
+    </div>
+  </section>
+  <section class="panel" aria-labelledby="search-title">
+    <div class="section-head"><h2 id="search-title">在原片中检索</h2></div>
+    <div class="selected">
+      <img id="reference-preview" alt="所选收藏动图" hidden>
+      <div><strong id="reference-name">请选择一条收藏</strong><small id="reference-source"></small></div>
+    </div>
+    <p id="selection-status" class="notice" role="status" hidden></p>
+    <form id="search-form">
+      <label class="field" for="video-path">新原片的本地路径</label>
+      <div class="row"><input type="text" id="video-path" required placeholder="例如 D:\Videos\新原片.mkv">
+        <button id="pick" type="button">选择文件</button></div>
+      <div class="row run-row"><label for="top-k">最多返回</label>
+        <input id="top-k" type="number" min="1" max="50" value="10" required aria-label="最多返回命中数">
+        <button id="run" type="submit" class="primary" disabled>查找相似片段</button></div>
+    </form>
+    <p id="search-status" class="notice" role="status">首次检索会为整部原片建立可复用的视觉索引。</p>
+    <progress id="progress" aria-label="检索进度" hidden></progress>
+  </section>
+</div>
+<section id="results" class="panel" aria-labelledby="results-title" hidden>
+  <div class="section-head"><h2 id="results-title">相似片段</h2></div>
+  <p id="result-summary" class="muted"></p>
+  <div class="quality-bar"><button id="quality" type="button" disabled>送入质量检查</button>
+    <span id="count" class="muted"></span></div>
+  <p id="quality-status" class="notice" role="status" hidden></p>
+  <div class="scroll"><table><thead><tr><th>选择</th><th>原片时间码</th><th>余弦相似度</th><th>来源收藏</th><th>片段</th><th>质量检查</th></tr></thead>
+    <tbody id="hits"></tbody></table></div>
+</section>
+<dialog id="preview"><div class="section-head"><h3 id="preview-title">片段预览</h3>
+  <button id="close-preview" type="button">关闭</button></div>
+  <video id="player" controls loop playsinline hidden></video><p id="preview-status" class="notice" role="status"></p>
+</dialog>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const api = "/api/favorite-search";
+const pageSize = 12;
+const params = new URLSearchParams(location.search);
+let reference = null, offset = 0, query = "", listVersion = 0;
+let activeJob = null, resultId = null, pollingTimer, busy = false, qualityBusy = false;
+let previewVersion = 0, previewUrl = null;
+const selections = new Set();
+const reportCells = new Map();
+const decisionText = {DISABLED:"未启用", KEEP_AS_IS:"原样保留", KEEP_FOR_REPAIR:"保留并修复",
+  REVIEW:"人工复核", REJECT:"淘汰", ABSTAIN:"证据不足"};
+const stages = {prepare:"正在校验原片与收藏", index:"正在构建原片视觉索引", search:"正在匹配参考收藏"};
+
+function notice(id, message, error=false) {
+  const el = $(id);
+  el.textContent = message;
+  el.classList.toggle("error", error);
+  el.hidden = !message;
+}
+function basename(path) { return String(path || "").split(/[\\/]/).pop(); }
+function clockTime(seconds) {
+  const ms = Math.round(Math.max(0, Number(seconds) || 0) * 1000);
+  const pad = num => String(num).padStart(2,"0");
+  return pad(Math.floor(ms / 3600000)) + ":" + pad(Math.floor(ms / 60000) % 60) + ":" +
+    pad(Math.floor(ms / 1000) % 60) + "." + String(ms % 1000).padStart(3,"0");
+}
+function spanText(row) {
+  if (row.start_sec == null || row.end_sec == null || row.end_sec <= row.start_sec) return "时间码未记录";
+  return clockTime(row.start_sec) + " – " + clockTime(row.end_sec);
+}
+function favoriteUrl(id) { return api + "/favorites/" + encodeURIComponent(id); }
+function jobUrl(id) { return api + "/jobs/" + encodeURIComponent(id); }
+function post(body) { return {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)}; }
+async function checked(url, options) {
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    const msg = Array.isArray(body.detail) ? body.detail.map(d => d.msg).join("，") : body.detail;
+    const error = new Error(msg || ("HTTP " + response.status));
+    error.status = response.status;
+    throw error;
+  }
+  return response;
+}
+async function json(url, options) { return (await checked(url, options)).json(); }
+function updateRun() { $("run").disabled = busy || qualityBusy || !reference || !$("video-path").value.trim(); }
+function reflectSelection() {
+  for (const btn of $("favorites").children) btn.setAttribute("aria-pressed", String(btn.dataset.id === reference?.favorite_id));
+}
+function selectFavorite(row) {
+  reference = row;
+  $("reference-name").textContent = row.name;
+  $("reference-source").textContent = [basename(row.source_video_path), spanText(row)].filter(Boolean).join(" · ");
+  $("reference-name").title = row.path;
+  $("reference-preview").src = favoriteUrl(row.favorite_id) + "/preview";
+  $("reference-preview").hidden = false;
+  notice("selection-status", "");
+  reflectSelection();
+  updateRun();
+}
+$("reference-preview").onerror = () => notice("selection-status", "收藏动图无法读取，可重新选择本地收藏。", true);
+async function loadFavorites(nextOffset) {
+  const version = ++listVersion;
+  $("previous").disabled = $("next").disabled = true;
+  notice("list-status", "正在读取收藏…");
+  try {
+    const data = await json(api + "/favorites?" + new URLSearchParams({q:query, limit:pageSize, offset:nextOffset}));
+    if (version !== listVersion) return;
+    offset = nextOffset;
+    const cards = data.items.map(row => {
+      const button = document.createElement("button"), img = document.createElement("img");
+      button.type = "button"; button.className = "favorite"; button.dataset.id = row.favorite_id;
+      button.title = row.name + "\n" + (row.source_video_path || row.path);
+      img.src = favoriteUrl(row.favorite_id) + "/thumbnail"; img.loading = "lazy"; img.alt = "";
+      const label = document.createElement("span"), time = document.createElement("small");
+      label.textContent = row.name; time.textContent = spanText(row);
+      button.append(img, label, time); button.onclick = () => selectFavorite(row);
+      return button;
+    });
+    $("favorites").replaceChildren(...cards);
+    reflectSelection();
+    $("previous").disabled = offset === 0; $("next").disabled = !data.has_more;
+    notice("list-status", cards.length ? "第 " + (offset/pageSize + 1) + " 页" : "没有符合条件的本地收藏。");
+  } catch (error) {
+    if (version === listVersion) {
+      $("favorites").replaceChildren();
+      notice("list-status", "读取收藏失败，重试筛选可重新加载。" + error.message, true);
+    }
+  }
+}
+$("filter-form").onsubmit = event => { event.preventDefault(); query = $("filter").value.trim(); loadFavorites(0); };
+$("previous").onclick = () => loadFavorites(Math.max(0,offset - pageSize));
+$("next").onclick = () => loadFavorites(offset + pageSize);
+$("video-path").oninput = updateRun;
+$("pick").onclick = async () => {
+  $("pick").disabled = true;
+  try {
+    const data = await json("/api/local-video/pick", post({}));
+    if (data.path) { $("video-path").value = data.path; updateRun(); }
+  } catch (error) { notice("selection-status", error.message, true); }
+  finally { $("pick").disabled = false; }
+};
+
+function updateQuality() {
+  $("count").textContent = "已选 " + selections.size + " / 5 个命中";
+  $("quality").disabled = !selections.size || qualityBusy;
+  for (const box of $("hits").querySelectorAll("input")) box.disabled = qualityBusy || (selections.size >= 5 && !box.checked);
+  updateRun();
+}
+function cell(row, value, cls="") {
+  const td = row.insertCell(); td.className = cls; td.textContent = value; return td;
+}
+function showResults(id, result) {
+  resultId = id; selections.clear(); reportCells.clear();
+  $("results").hidden = false; $("hits").replaceChildren();
+  $("result-summary").textContent = basename(result.video_path) + " · " + result.matches.length + " 个命中 · " +
+    (result.index_cache_hit ? "复用索引" : "已建立索引") + "（" + result.index_window_count + " 个窗口） · " + result.model;
+  for (const hit of result.matches) {
+    const row = $("hits").insertRow(), box = document.createElement("input");
+    box.type = "checkbox"; box.setAttribute("aria-label","选择 " + spanText(hit));
+    box.onchange = () => { if (box.checked) selections.add(hit.hit_id); else selections.delete(hit.hit_id); updateQuality(); };
+    row.insertCell().append(box);
+    cell(row,spanText(hit),"time"); cell(row,Number(hit.score).toFixed(4),"score");
+    const origin = cell(row,result.favorite.name,"origin");
+    origin.title = "收藏 ID " + hit.favorite_id + " · " + (result.favorite.path || "");
+    const actions = cell(row,"","actions"), play = document.createElement("button"), edit = document.createElement("a");
+    play.type = "button"; play.textContent = "预览"; play.onclick = () => openPreview(id, hit);
+    edit.className = "action-link"; edit.textContent = "微调";
+    edit.href = "/clip-editor?" + new URLSearchParams({video_path:result.video_path,video_sha256:result.video_sha256,
+                                                       start_sec:hit.start_sec,end_sec:hit.end_sec});
+    actions.append(play, edit);
+    reportCells.set(hit.hit_id, cell(row,"待送检","report"));
+  }
+  updateQuality();
+}
+function renderQuality(quality) {
+  qualityBusy = Boolean(quality && ["queued","running"].includes(quality.status));
+  updateQuality();
+  if (!quality) { notice("quality-status",""); return; }
+  if (quality.status === "failed") { notice("quality-status", "质量检查失败。" + quality.error, true); return; }
+  if (qualityBusy) {
+    notice("quality-status", quality.status === "queued" ? "已提交，正在等候质量检查。" : "正在检查所选片段，模型可能需要几分钟。");
+    return;
+  }
+  const report = quality.report;
+  for (const item of report.items) {
+    const reasons = (item.reasons || []).join("，");
+    const cuts = (item.cut_times || []).map(clockTime);
+    const text = [decisionText[item.decision] || item.decision,
+      item.confidence == null ? "" : "置信度 " + Number(item.confidence).toFixed(2),
+      cuts.length ? "切点 " + cuts.join("、") : "", reasons].filter(Boolean).join(" · ");
+    if (reportCells.has(item.hit_id)) reportCells.get(item.hit_id).textContent = text;
+  }
+  notice("quality-status", !report.enabled ? "当前配置未启用质量检查。" :
+    "已检查 " + report.items.length + " 个命中" + (report.report_only ? "，结果仅供复核。" : "。"));
+}
+function renderState(job) {
+  busy = ["running","queued"].includes(job.status); updateRun();
+  $("progress").hidden = !busy;
+  if (busy) {
+    const {stage,done,total} = job.progress;
+    const label = job.status === "queued" ? "正在排队" : (stages[stage] || stage);
+    notice("search-status", label + (total ? " · " + done + " / " + total : "…"));
+    if (total) { $("progress").max = total; $("progress").value = done; } else $("progress").removeAttribute("value");
+  } else if (job.status === "failed") {
+    notice("search-status", "检索失败。" + job.error, true);
+  } else {
+    notice("search-status", job.result.matches.length ? "检索完成。" : "检索完成，未找到匹配片段。");
+    if (resultId !== job.job_id) showResults(job.job_id, job.result);
+    renderQuality(job.quality);
+  }
+  if (busy || qualityBusy) queuePoll(job.job_id);
+}
+function queuePoll(id, delay=1200) {
+  clearTimeout(pollingTimer);
+  pollingTimer = setTimeout(() => poll(id), delay);
+}
+async function poll(id) {
+  try {
+    const job = await json(jobUrl(id));
+    if (activeJob === id) renderState(job);
+  } catch (error) {
+    if (activeJob !== id) return;
+    if (error.status === 404) {
+      busy = qualityBusy = false; $("progress").hidden = true; updateRun(); updateQuality();
+      notice("search-status", error.message, true);
+    } else {
+      notice("search-status", "暂时无法读取进度，正在重连。" + error.message, true);
+      queuePoll(id, 3000);
+    }
+  }
+}
+function clearResults() {
+  clearTimeout(pollingTimer); activeJob = resultId = null; qualityBusy = false;
+  $("results").hidden = true; $("hits").replaceChildren(); notice("quality-status", "");
+}
+$("search-form").onsubmit = async event => {
+  event.preventDefault(); if (!reference || busy || qualityBusy) return;
+  clearResults(); busy = true; updateRun(); notice("search-status","正在提交检索…");
+  try {
+    const job = await json(api + "/jobs", post({favorite_id:reference.favorite_id,video_path:$("video-path").value.trim(),top_k:Number($("top-k").value)}));
+    activeJob = job.job_id;
+    const url = new URL(location.href);
+    url.search = new URLSearchParams({job:activeJob, favorite_id:job.favorite_id}).toString();
+    history.replaceState(null,"",url); renderState(job);
+  } catch (error) { busy = false; updateRun(); notice("search-status",error.message,true); }
+};
+$("quality").onclick = async () => {
+  if (!resultId || qualityBusy || !selections.size) return;
+  const id = resultId; qualityBusy = true; updateQuality(); notice("quality-status","正在提交质量检查…");
+  try {
+    const job = await json(jobUrl(id) + "/quality", post({hit_ids:Array.from(selections)}));
+    if (activeJob === id) renderState(job);
+  } catch (error) {
+    if (activeJob === id) { qualityBusy = false; updateQuality(); notice("quality-status", error.message, true); }
+  }
+};
+function resetPlayer() {
+  ++previewVersion;
+  const player = $("player");
+  player.pause(); player.removeAttribute("src"); player.load(); player.hidden = true;
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = null;
+}
+async function openPreview(id, hit) {
+  resetPlayer(); const version = previewVersion;
+  $("preview-title").textContent = "片段预览 · " + spanText(hit);
+  $("preview").showModal(); notice("preview-status","正在准备片段…");
+  try {
+    const response = await checked(jobUrl(id) + "/matches/" + encodeURIComponent(hit.hit_id) + "/preview");
+    const blob = await response.blob();
+    if (version !== previewVersion) return;
+    previewUrl = URL.createObjectURL(blob);
+    const player = $("player"); player.src = previewUrl; player.hidden = false;
+    notice("preview-status",""); player.play().catch(() => {});
+  } catch (error) { if (version === previewVersion) notice("preview-status",error.message,true); }
+}
+$("close-preview").onclick = () => $("preview").close();
+$("preview").onclose = resetPlayer;
+$("player").onerror = () => { if (previewUrl) notice("preview-status","当前浏览器无法播放该片段。",true); };
+async function initialize() {
+  if (document.referrer) {
+    const previous = new URL(document.referrer);
+    if (["localhost","127.0.0.1"].includes(previous.hostname) && previous.origin !== location.origin)
+      sessionStorage.setItem("gifagentWorkbench",previous.origin);
+  }
+  const workbench = sessionStorage.getItem("gifagentWorkbench");
+  if (workbench) { $("back").href = workbench; $("back").hidden = false; }
+  loadFavorites(0);
+  const id = params.get("job"), favoriteId = params.get("favorite_id"), candidateId = params.get("candidate_id");
+  if (favoriteId || candidateId) {
+    try {
+      const record = await json(favoriteId ? favoriteUrl(favoriteId) : api + "/favorites/by-candidate/" + encodeURIComponent(candidateId));
+      if (!reference) selectFavorite(record);
+    } catch (error) { notice("selection-status",error.message,true); }
+  }
+  if (id && !activeJob) {
+    activeJob = id;
+    try {
+      const job = await json(jobUrl(id));
+      $("video-path").value = job.video_path; $("top-k").value = job.top_k;
+      if (!reference && job.result) selectFavorite(job.result.favorite);
+      renderState(job);
+    } catch (error) { notice("search-status",error.message,true); }
+  }
+}
+initialize();
+</script>
+</body>
+</html>

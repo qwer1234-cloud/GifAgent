@@ -219,7 +219,7 @@ def test_two_tier_and_legacy_produce_the_same_clip_intervals():
     ]
 
 
-def test_refine_provisional_best_frames_match_synthesize(tmp_path, monkeypatch):
+def test_timed_backfill_and_synthesis_keep_their_original_peak_choices(tmp_path, monkeypatch):
     from scripts import test_video_adaptive as mod
 
     work_dir = tmp_path / "refine_work"
@@ -227,13 +227,14 @@ def test_refine_provisional_best_frames_match_synthesize(tmp_path, monkeypatch):
     frames_dir.mkdir(parents=True)
 
     scored = []
-    for timestamp, worth in ((10, 0.80), (16, 0.88), (40, 0.91)):
+    for timestamp, worth, intensity in ((10, 0.80, 0.95), (16, 0.88, 0.42), (40, 0.91, 0.88)):
         path = frames_dir / f"ts_{timestamp:06d}.jpg"
         path.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 600)
         scored.append({
             "timestamp": timestamp,
             "path": str(path),
             "gif_worthiness": worth,
+            "sex_act": intensity,
             "caption": "",
             "emotional_core": "?",
         })
@@ -311,18 +312,18 @@ def test_refine_provisional_best_frames_match_synthesize(tmp_path, monkeypatch):
                 {"artifact_id": "c", "path": refine_path, "clip_id": None}
             ]
         },
+        clip_llm=False,
     )
     synth_manifest = json.loads(
         Path(synth_out["_artifacts"][0]["path"]).read_text(encoding="utf-8")
     )
 
-    provisional = merge_scored_frames_into_clips(
-        refine_manifest["frames"], **_merge_kwargs(cfg)
-    )
-    assert {clip["best_frame"]["timestamp"] for clip in provisional} == {
-        clip["best_frame_ts"] for clip in synth_manifest["clips"]
-    }
-    assert all(clip.get("caption") for clip in synth_manifest["clips"])
+    # Backfill includes intensity; timed synthesis selects by worthiness alone.
+    assert [frame["timestamp"] for frame in refine_manifest["frames"] if frame.get("caption")] == [10, 40]
+    assert [clip["best_frame_ts"] for clip in synth_manifest["clips"]] == [16, 40]
+    assert [clip["caption"] for clip in synth_manifest["clips"]] == [
+        "", "visible action at 40.0",
+    ]
 
 
 def test_scoring_options_apply_schema_num_predict_caps():

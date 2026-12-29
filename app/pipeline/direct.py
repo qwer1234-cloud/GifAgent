@@ -18,13 +18,15 @@ import time
 from app.config import load_config
 from app.db import init_db
 from app.pipeline.config import _extract_direct_snapshot_config
+from app.pipeline.export_source import direct_export_source
 from app.pipeline.quality_bridge import _QUALITY_LINEAGE_FIELDS, _resolve_quality_runtime_snapshot
+from app.pipeline.ranking import FAVORITE_RANK_SCORE_FIELDS
 from app.pipeline.scoring import (
-    _load_scored_checkpoint,
+    _read_scored_checkpoint,
     _save_scored_checkpoint,
     frame_passes_keep_gate,
 )
-from app.pipeline.stage_io import (
+from app.pipeline.stage_manifests import (
     _hash_artifact_id,
     _load_manifest,
     _save_manifest,
@@ -47,6 +49,7 @@ from app.pipeline.vlm_runtime import (
 from app.services.export_cleanup import (
     ExportDirectoryBusyError,
     ExportDirectoryLock,
+    check_export_owner,
     cleanup_adaptive_export_dir,
 )
 from app.services.gif_naming import build_gif_filename
@@ -223,15 +226,36 @@ def run_pipeline(
     )
 
     # ---- Stages 2-4: sample -> vlm -> refine (checkpoint aware) --------
-    resumed_scored = _load_scored_checkpoint(
+    union_config = None
+    if cfg.get("sampling_mode") == "lighthouse_union":
+        union_config = {
+            key: value for key, value in cfg.items()
+            if key.startswith((
+                "sample_", "refine_", "merge_", "score_", "vlm_", "caption_backfill_",
+            ))
+            or key in (
+                "max_refine_frames", "max_merge_span_s", "min_brightness",
+                "worthiness_threshold", "sex_act_threshold",
+            )
+        }
+        union_config["lighthouse_device"] = os.getenv("LIGHTHOUSE_DEVICE", "cpu").strip().lower()
+    checkpoint = _read_scored_checkpoint(
         frames_dir,
         video_path,
         vlm_model=VLM_MODEL,
         score_prompt_mode=SCORE_PROMPT_MODE,
+        union_config=union_config,
     )
     total_samples = 0
     dark_dropped = 0
-    if resumed_scored:
+    if checkpoint is not None:
+        resumed_scored = checkpoint["scored"]
+        sampling_metadata = {}
+        if union_config is not None:
+            union_state = checkpoint["union_state"]
+            sampling_metadata["sampling_arms"] = union_state["sampling_arms"]
+            total_samples = union_state["total_samples"]
+            dark_dropped = union_state["dark_dropped"]
         print(
             f"  Sampling skipped ({len(resumed_scored)} scored frames from checkpoint)"
         )
@@ -267,6 +291,7 @@ def run_pipeline(
                 "refine_parsed": 0,
                 "refine_failed": 0,
                 "frames": scored,
+                **sampling_metadata,
                 "output_key": "refine",
             },
         )
@@ -315,12 +340,21 @@ def run_pipeline(
             if full is not None:
                 for key, value in full.items():
                     frame.setdefault(key, value)
+        union_state = None
+        if union_config is not None:
+            union_state = {
+                "config": union_config,
+                "sampling_arms": refine_out["sampling_arms"],
+                "total_samples": total_samples,
+                "dark_dropped": dark_dropped,
+            }
         _save_scored_checkpoint(
             frames_dir,
             video_path,
             scored,
             vlm_model=VLM_MODEL,
             score_prompt_mode=SCORE_PROMPT_MODE,
+            union_state=union_state,
         )
         print(f"  Wrote scored checkpoint ({len(scored)} frames)")
     refine_ref = _lineage_manifest_ref(refine_path, "refine_manifest")
@@ -471,7 +505,7 @@ def run_pipeline(
 
     # ---- Stage 7 fan-out: one gif_clip run per ranked clip ---------------
     print(
-        f"\n[4/4] Exporting {output_count}/{deduped_count} GIFs (4K) "
+        f"\n[4/4] Exporting {output_count}/{deduped_count} WebP clips "
         f"({OUTPUT_RATIO*100:.0f}% ratio, cap={MAX_OUTPUT})..."
     )
 
@@ -485,95 +519,100 @@ def run_pipeline(
     gif_export_results = []
     potplayer_pbf_path = None
 
-    for i, clip in enumerate(ranked_clips):
-        clip_id = str(clip.get("clip_id") or "")
-        best = _best_frame_for(clip)
-        common = {
-            "index": i + 1,
-            "transition_action": clip.get("transition_action"),
-            "transition_risk": clip.get("transition_risk"),
-            "motion_type": clip.get("motion_type"),
-            "guard_reason": clip.get("guard_reason"),
-            "guarded_export_window": bool(
-                clip.get("guarded_export_window", False)
-            ),
-            "quality_assessment": clip.get("quality_assessment"),
-            "action_boundary_mode": clip.get("action_boundary_mode"),
-            "action_start_ts": clip.get("action_start_ts"),
-            "action_peak_ts": clip.get("action_peak_ts"),
-            "action_end_ts": clip.get("action_end_ts"),
-            "action_completeness_score": clip.get(
-                "action_completeness_score"
-            ),
-            "action_boundary_confidence": clip.get(
-                "action_boundary_confidence"
-            ),
-            "loop_quality_score": clip.get("loop_quality_score"),
-            "action_split_index": clip.get("action_split_index"),
-            "action_split_count": clip.get("action_split_count"),
-            "action_split_reason": clip.get("action_split_reason"),
-            "action_vlm_verified": bool(
-                clip.get("action_vlm_verified", False)
-            ),
-            "action_fallback_reason": clip.get(
-                "action_fallback_reason"
-            ),
-            "action_analysis_version": clip.get(
-                "action_analysis_version"
-            ),
-        }
-        try:
-            gif_out = _stage_gif_clip(
-                video_path, frames_dir, export_dir, work_dir, cfg,
-                clip_id=clip_id,
-                inputs=gif_input_refs,
-            )
-        except Exception as exc:
-            start = float(clip.get("start_ts") or 0)
-            end = float(clip.get("end_ts") or 0)
+    with direct_export_source(video_path, ranked_clips) as source_for_clip:
+        for i, clip in enumerate(ranked_clips):
+            clip_id = str(clip.get("clip_id") or "")
+            best = _best_frame_for(clip)
+            common = {
+                "index": i + 1,
+                "rank": clip.get("rank", i + 1),
+                "export_sequence": clip.get("export_sequence", i + 1),
+                "transition_action": clip.get("transition_action"),
+                "transition_risk": clip.get("transition_risk"),
+                "motion_type": clip.get("motion_type"),
+                "guard_reason": clip.get("guard_reason"),
+                "guarded_export_window": bool(
+                    clip.get("guarded_export_window", False)
+                ),
+                "quality_assessment": clip.get("quality_assessment"),
+                "action_boundary_mode": clip.get("action_boundary_mode"),
+                "action_start_ts": clip.get("action_start_ts"),
+                "action_peak_ts": clip.get("action_peak_ts"),
+                "action_end_ts": clip.get("action_end_ts"),
+                "action_completeness_score": clip.get(
+                    "action_completeness_score"
+                ),
+                "action_boundary_confidence": clip.get(
+                    "action_boundary_confidence"
+                ),
+                "loop_quality_score": clip.get("loop_quality_score"),
+                "action_split_index": clip.get("action_split_index"),
+                "action_split_count": clip.get("action_split_count"),
+                "action_split_reason": clip.get("action_split_reason"),
+                "action_vlm_verified": bool(
+                    clip.get("action_vlm_verified", False)
+                ),
+                "action_fallback_reason": clip.get(
+                    "action_fallback_reason"
+                ),
+                "action_analysis_version": clip.get(
+                    "action_analysis_version"
+                ),
+            }
+            try:
+                gif_out = _stage_gif_clip(
+                    video_path, frames_dir, export_dir, work_dir, cfg,
+                    clip_id=clip_id,
+                    inputs=gif_input_refs,
+                    verified_source=source_for_clip(i),
+                )
+            except Exception as exc:
+                start = float(clip.get("start_ts") or 0)
+                end = float(clip.get("end_ts") or 0)
+                gif_export_results.append({
+                    **common,
+                    "path": os.path.join(
+                        export_dir,
+                        build_gif_filename(
+                            video_name, clip.get("export_sequence", i + 1), start, end,
+                            sequence_width=len(str(len(ranked_clips))), extension="webp",
+                        ),
+                    ),
+                    "status": "FAILED",
+                    "size_bytes": None,
+                    "error": str(exc),
+                    "start_ts": start,
+                    "end_ts": end,
+                })
+                continue
+            gif_manifest = _load_manifest(work_dir, f"gif_clip_{clip_id}")
             gif_export_results.append({
                 **common,
-                "path": os.path.join(
-                    export_dir,
-                    build_gif_filename(
-                        video_name, clip.get("rank", i + 1), start, end
-                    ),
-                ),
-                "status": "FAILED",
-                "size_bytes": None,
-                "error": str(exc),
-                "start_ts": start,
-                "end_ts": end,
+                "path": gif_out["gif_path"],
+                "status": "OK",
+                "size_bytes": gif_manifest.get("size_bytes"),
+                "error": None,
+                "start_ts": gif_manifest.get("start_ts"),
+                "end_ts": gif_manifest.get("end_ts"),
+                **{
+                    field: gif_manifest[field]
+                    for field in _QUALITY_LINEAGE_FIELDS
+                    if field in gif_manifest
+                },
             })
-            continue
-        gif_manifest = _load_manifest(work_dir, f"gif_clip_{clip_id}")
-        gif_export_results.append({
-            **common,
-            "path": gif_out["gif_path"],
-            "status": "OK",
-            "size_bytes": gif_manifest.get("size_bytes"),
-            "error": None,
-            "start_ts": gif_manifest.get("start_ts"),
-            "end_ts": gif_manifest.get("end_ts"),
-            **{
-                field: gif_manifest[field]
-                for field in _QUALITY_LINEAGE_FIELDS
-                if field in gif_manifest
-            },
-        })
-        exported_bookmarks.append(
-            PotPlayerBookmark(
-                start_s=float(gif_manifest.get("start_ts") or 0),
-                end_s=float(gif_manifest.get("end_ts") or 0),
-                rank=i + 1,
-                score=clip.get("gif_worthiness") or 0.0,
-                merged=int(clip.get("frame_count", 1)) > 1,
-                caption=best.get("caption")
-                or best.get("reason")
-                or best.get("emotional_core")
-                or "",
+            exported_bookmarks.append(
+                PotPlayerBookmark(
+                    start_s=float(gif_manifest.get("start_ts") or 0),
+                    end_s=float(gif_manifest.get("end_ts") or 0),
+                    rank=i + 1,
+                    score=clip.get("gif_worthiness") or 0.0,
+                    merged=int(clip.get("frame_count", 1)) > 1,
+                    caption=best.get("caption")
+                    or best.get("reason")
+                    or best.get("emotional_core")
+                    or "",
+                )
             )
-        )
 
     gif_attempted = len(gif_export_results)
     gif_succeeded = sum(item["status"] == "OK" for item in gif_export_results)
@@ -589,6 +628,8 @@ def run_pipeline(
     # ---- Build output dict ------------------------------------------------
     output = {
         "video": video_path,
+        "sampling_mode": cfg.get("sampling_mode", "timed"),
+        "ranking_mode": rank_manifest.get("ranking_mode", "base"),
         "sample_interval": SAMPLE_INTERVAL,
         "total_samples": total_samples,
         "scored_kept": len(scored),
@@ -608,9 +649,9 @@ def run_pipeline(
         "dark_dropped": dark_dropped,
         "score_prompt_mode": SCORE_PROMPT_MODE,
         "embed_dedup_threshold": cfg["embed_sim_threshold"],
-        "embed_dedup_enabled": cfg["embed_dedup_enabled"],
+        "embed_dedup_enabled": union_config is None and cfg["embed_dedup_enabled"],
         "embed_dedup_max_gap_s": float(cfg.get("embed_dedup_max_gap_s", 0)),
-        "temporal_dedup_enabled": cfg["temporal_dedup_enabled"],
+        "temporal_dedup_enabled": union_config is None and cfg["temporal_dedup_enabled"],
         "temporal_dedup_min_gap_s": cfg["temporal_dedup_min_gap_s"],
         "grid_sample_timestamps": grid_sample_timestamps,
         "potplayer_pbf_enabled": POTPLAYER_PBF_ENABLED,
@@ -640,12 +681,14 @@ def run_pipeline(
         "top_clips": [
             {
                 "rank": i + 1,
+                "export_sequence": clip.get("export_sequence", i + 1),
                 "timestamp": best["timestamp"],
                 "start_ts": gif_export_results[i]["start_ts"],
                 "end_ts": gif_export_results[i]["end_ts"],
                 "gif_worthiness": clip["gif_worthiness"],
                 "sex_act": clip.get("sex_act", best.get("sex_act")),
                 "final_score": clip.get("final_score", clip["gif_worthiness"]),
+                **{field: clip[field] for field in FAVORITE_RANK_SCORE_FIELDS if field in clip},
                 "profile_score": clip.get("profile_score"),
                 "score_profile_version": clip.get("score_profile_version"),
                 "duration": (
@@ -698,6 +741,9 @@ def run_pipeline(
         ],
     }
 
+    if "favorite_ranking" in rank_manifest:
+        output["favorite_ranking"] = rank_manifest["favorite_ranking"]
+
     if gif_failed:
         raise SystemExit(1)
 
@@ -733,9 +779,14 @@ def run_direct_mode(
     cfg = _extract_direct_snapshot_config(config_data)
 
     print("=" * 60)
+    sampling_label = (
+        "timed + Lighthouse window union"
+        if cfg.get("sampling_mode") == "lighthouse_union"
+        else f"every {cfg['sample_interval']}s"
+    )
     print(
         f"Adaptive GIF Extraction -- "
-        f"{cfg['sample_interval']}s intervals, "
+        f"{sampling_label}, "
         f"ratio={cfg['output_ratio']}, cap={cfg['max_output']}"
     )
     print("=" * 60)
@@ -748,6 +799,7 @@ def run_direct_mode(
         raise SystemExit(2)
     atexit.register(export_lock.release)
 
+    check_export_owner(EXPORT_DIR, video_path)
     if cfg["clear_output_dir"]:
         removed = cleanup_adaptive_export_dir(EXPORT_DIR, video_name=video_name)
         if removed:
@@ -790,7 +842,7 @@ def run_direct_mode(
         print(f"\n{'='*60}")
         print(f"Two-pass adaptive extraction complete!")
         print(
-            f"  Sampling: every {output.get('sample_interval')}s, "
+            f"  Sampling: {sampling_label}, "
             f"refine {output.get('refine_radius')}s radius @ {output.get('refine_interval')}s"
         )
         print(

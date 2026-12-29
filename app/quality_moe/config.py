@@ -90,7 +90,7 @@ def freeze_quality_runtime_config(
                 embedding.get("manage_lifecycle", False),
             )),
             launch_mode=str(primary.get(
-                "launch_mode", embedding.get("launch_mode", "wsl") or "wsl"
+                "launch_mode", embedding.get("launch_mode") or "wsl"
             )).lower(),
             wsl_distro=str(primary.get(
                 "wsl_distro", embedding.get("wsl_distro", "Ubuntu-20.04")
@@ -126,7 +126,7 @@ def freeze_quality_runtime_config(
         return text.lower() == "auto" or is_ephemeral_wsl_endpoint(text)
 
     vlm_mapping = vlm if isinstance(vlm, dict) else {}
-    configured_vlm = str(vlm_mapping.get("base_url", "") or "").strip()
+    configured_vlm = str(vlm_mapping.get("base_url") or "").strip()
     resolved_vlm = ""
     if should_resolve_auto(configured_vlm):
         resolved_vlm = resolve_auto(vlm_mapping, name="VLM")
@@ -137,7 +137,7 @@ def freeze_quality_runtime_config(
 
     if not isinstance(judge, dict):
         return snapshot
-    configured_judge = str(judge.get("base_url", "") or "").strip()
+    configured_judge = str(judge.get("base_url") or "").strip()
     judge_state = configured_judge.lower()
     if judge_state == "inherit_vlm":
         if not resolved_vlm:

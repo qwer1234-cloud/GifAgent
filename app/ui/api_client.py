@@ -43,7 +43,7 @@ class GifAgentApiClient:
             # FastAPI wraps the error detail in {"detail": original_dict}
             detail = body.get("detail", body) if isinstance(body, dict) else body
             return {
-                "error": "active job exists for directory",
+                "error": detail.get("detail", "Job conflict") if isinstance(detail, dict) else str(detail),
                 "detail": detail,
             }
 
@@ -62,17 +62,22 @@ class GifAgentApiClient:
     # Public API
     # ------------------------------------------------------------------
 
-    def create_task(self, directory: str, limit: int, extensions: str) -> dict:
+    def create_task(
+        self, directory: str, limit: int, extensions: str, *,
+        sampling_mode: str | None = None, ranking_mode: str | None = None,
+    ) -> dict:
         """POST /api/tasks/jobs — create a new task job."""
-        return self._request(
-            "POST",
-            "/api/tasks/jobs",
-            json={
-                "directory": directory,
-                "limit": limit,
-                "extensions": extensions,
-            },
-        )
+        payload: dict[str, object] = {
+            "directory": directory, "limit": limit, "extensions": extensions,
+        }
+        adaptive = {
+            key: value
+            for key, value in {"sampling_mode": sampling_mode, "ranking_mode": ranking_mode}.items()
+            if value is not None
+        }
+        if adaptive:
+            payload["config_json"] = {"adaptive": adaptive}
+        return self._request("POST", "/api/tasks/jobs", json=payload)
 
     def cancel_task(self, job_id: str) -> dict:
         """POST /api/tasks/jobs/{job_id}/cancel — cancel a running job."""
@@ -98,7 +103,7 @@ class GifAgentApiClient:
             params={"limit": limit},
         )
 
-    def task_events(self, after_id: int = 0) -> dict:
+    def task_events(self, after_id: int = 0, *, latest: bool = False) -> dict:
         """GET /api/tasks/events — return task events.
 
         Returns a list on success (wrapped for compatibility with the
@@ -107,5 +112,5 @@ class GifAgentApiClient:
         return self._request(
             "GET",
             "/api/tasks/events",
-            params={"after_id": after_id, "limit": 200},
+            params={"after_id": after_id, "limit": 50 if latest else 200, "latest": latest},
         )

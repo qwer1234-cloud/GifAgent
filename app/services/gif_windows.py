@@ -81,3 +81,25 @@ def build_export_window(
     start = min(start, total_duration - duration)
     end = start + duration
     return ExportWindow(start_s=start, end_s=end, duration_s=duration)
+
+
+def resolve_export_window(
+    clip: Mapping[str, object],
+    *,
+    total_duration_s: float,
+    min_duration_s: float,
+    max_duration_s: float,
+    single_frame_max_duration_s: float | None = None,
+) -> ExportWindow:
+    """Use a finalized interval or the shared bounded fallback window."""
+    if clip.get("guarded_export_window") or clip.get("resolved_export_window"):
+        start = float(clip["start_ts"])  # type: ignore[arg-type]
+        end = float(clip["end_ts"])  # type: ignore[arg-type]
+        return ExportWindow(start_s=start, end_s=end, duration_s=end - start)
+    return build_export_window(
+        clip,
+        total_duration_s=total_duration_s,
+        min_duration_s=min_duration_s,
+        max_duration_s=max_duration_s,
+        single_frame_max_duration_s=single_frame_max_duration_s,
+    )

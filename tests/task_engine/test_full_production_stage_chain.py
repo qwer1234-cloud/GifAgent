@@ -497,7 +497,7 @@ def _drive_full_chain(
             "artifacts": artifacts, "art_by_kind": art_by_kind,
             "vlm_stub": vlm_stub, "llm_stub": llm_stub,
             "vlm_requests": vlm_requests, "llm_requests": llm_requests,
-            "formal_dir": export_base / "test",
+            "formal_dir": export_base / "videos" / "test",
             "video_status": vid_status, "job_status": job_status,
             "sample_frame_count": sample_frame_count,
             "max_attempts": max_attempts,
@@ -547,6 +547,9 @@ class TestFullProductionStageChain:
             from app.task_engine.fingerprints import sha256_file
             for art in artifacts:
                 p = Path(art["path"])
+                if art["artifact_kind"] == "gif_file":
+                    assert not p.exists(), "published GIF work copy should be retired"
+                    continue
                 assert p.exists()
                 assert sha256_file(p) == art["sha256"]
                 assert p.stat().st_size == art["size_bytes"]
@@ -592,7 +595,7 @@ class TestFullProductionStageChain:
             # -- GIF published --
             formal_dir = d["formal_dir"]
             assert formal_dir.exists()
-            gifs = [f for f in formal_dir.iterdir() if f.suffix == ".gif"]
+            gifs = [f for f in formal_dir.iterdir() if f.suffix == ".webp"]
             assert len(gifs) >= 1
 
             # Task 5 Step 5: PBF with parsed start/end.
@@ -790,7 +793,7 @@ class TestFullProductionStageChain:
 
             # No GIFs published.
             fd = d["formal_dir"]
-            gifs = [f for f in fd.iterdir() if f.suffix == ".gif"] if fd.exists() else []
+            gifs = [f for f in fd.iterdir() if f.suffix in {".gif", ".webp"}] if fd.exists() else []
             assert not gifs, f"zero-clip must not publish GIFs, got {[p.name for p in gifs]}"
 
             conn.close()

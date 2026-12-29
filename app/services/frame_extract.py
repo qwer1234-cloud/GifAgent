@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
+from PIL import Image
+
 
 @dataclass(frozen=True)
 class FrameExtractResult:
@@ -29,6 +31,13 @@ class FrameExtractResult:
     ok: bool
     returncode: int | None
     error: str
+
+
+def mean_brightness(path: str) -> float:
+    """Mean 8-bit luminance, with the same Pillow conversion as both sampling stages."""
+    with Image.open(path) as image, image.convert("L") as gray:
+        total: int = sum(level * count for level, count in enumerate(gray.histogram()))
+        return float(total / (gray.width * gray.height))
 
 
 def _format_timestamp(value: float) -> str:

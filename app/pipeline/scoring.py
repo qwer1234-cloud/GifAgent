@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -25,7 +27,11 @@ def parse_vlm_response(raw_text: str) -> dict:
     result = parse_json_response(raw_text)
     if not result.ok:
         return {"_parse_error": True, "_raw": raw_text[:500]}
-    cleaned, errors = validate_frame_analysis(result.data)
+    return _clean_vlm_analysis(result.data)
+
+
+def _clean_vlm_analysis(payload: Any) -> dict[str, Any]:
+    cleaned, errors = validate_frame_analysis(payload)
     if errors:
         cleaned["_quality_errors"] = errors
     return cleaned
@@ -40,8 +46,9 @@ def _video_identity(video_path: str) -> dict[str, object]:
     }
 
 
-def _scored_checkpoint_path(frames_dir: str) -> str:
-    return os.path.join(frames_dir, "scored_checkpoint.json")
+def _scored_checkpoint_path(frames_dir: str, *, union: bool = False) -> str:
+    filename = "scored_lighthouse_union_checkpoint.json" if union else "scored_checkpoint.json"
+    return os.path.join(frames_dir, filename)
 
 
 def _load_scored_checkpoint(
@@ -51,7 +58,21 @@ def _load_scored_checkpoint(
     vlm_model: str,
     score_prompt_mode: str,
 ) -> list[dict] | None:
-    path = _scored_checkpoint_path(frames_dir)
+    checkpoint = _read_scored_checkpoint(
+        frames_dir, video_path, vlm_model=vlm_model, score_prompt_mode=score_prompt_mode,
+    )
+    return checkpoint["scored"] if checkpoint is not None else None
+
+
+def _read_scored_checkpoint(
+    frames_dir: str,
+    video_path: str,
+    *,
+    vlm_model: str,
+    score_prompt_mode: str,
+    union_config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    path = _scored_checkpoint_path(frames_dir, union=union_config is not None)
     if not os.path.exists(path):
         return None
     try:
@@ -64,9 +85,34 @@ def _load_scored_checkpoint(
     if data.get("vlm_model") != vlm_model or data.get("score_prompt_mode") != score_prompt_mode:
         return None
     scored = data.get("scored")
-    if not isinstance(scored, list) or not scored:
+    if not isinstance(scored, list):
         return None
-    return scored
+    if union_config is None:
+        return data if scored else None
+    union_state = data.get("union_state")
+    if not isinstance(union_state, dict) or union_state.get("config") != union_config:
+        return None
+    if any(type(union_state.get(key)) is not int or union_state[key] < 0
+           for key in ("total_samples", "dark_dropped")):
+        return None
+    arms = union_state.get("sampling_arms")
+    if not isinstance(arms, dict) or set(arms) != {"A", "B"}:
+        return None
+    if any(
+        not isinstance(times, list)
+        or any(type(ts) not in (int, float) or not math.isfinite(ts) for ts in times)
+        for times in arms.values()
+    ):
+        return None
+    timestamps = set(arms["A"]) | set(arms["B"])
+    if any(
+        not isinstance(frame, dict)
+        or type(frame.get("timestamp")) not in (int, float)
+        or frame["timestamp"] not in timestamps
+        for frame in scored
+    ):
+        return None
+    return data
 
 
 def _save_scored_checkpoint(
@@ -76,6 +122,7 @@ def _save_scored_checkpoint(
     *,
     vlm_model: str,
     score_prompt_mode: str,
+    union_state: dict[str, Any] | None = None,
 ) -> None:
     payload = {
         "video": _video_identity(video_path),
@@ -95,7 +142,9 @@ def _save_scored_checkpoint(
             for item in scored
         ],
     }
-    path = _scored_checkpoint_path(frames_dir)
+    if union_state is not None:
+        payload.update(scored=scored, union_state=union_state)
+    path = _scored_checkpoint_path(frames_dir, union=union_state is not None)
     tmp_path = path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, ensure_ascii=False)
@@ -135,8 +184,6 @@ def _score_vlm_frame(
       to 3 times (seventh-review Task 2 Step 2: parse error used to return
       after 1 attempt while claiming "after N attempts"; now it saves the
       error and continues the loop).
-    * ``parse_vlm_response`` returning ``_parse_error`` is treated as a
-      retryable failure, NOT a success.
     * A successful HTTP+JSON response whose ``gif_worthiness`` is missing,
       boolean, non-numeric, non-finite, or not a unit float / 0-100 integer
       is a FAILURE -- the caller NEVER gets a default 0.5 score
@@ -186,36 +233,22 @@ def _score_vlm_frame(
                 response_json = resp.json()
                 generated_tokens += _response_eval_count(response_json)
                 raw = response_json.get("response", "")
-                # Read + validate the raw gif_worthiness BEFORE parse_vlm_response
-                # (validate_frame_analysis coerces bool->float, drops unconvertible
-                # strings to None, and even raises on float("high") - all of which
-                # would hide invalid values from the strict check).
-                # Use parse_json_response so LLaVA prose/markdown wrappers still
-                # yield the JSON object; json.loads(raw) rejects those.
-                raw_worthiness: object = None
-                parse_error_msg: str | None = None
+                # Check the raw score before cleaning any caption fields.
                 parsed_result = parse_json_response(raw if isinstance(raw, str) else "")
                 raw_parsed = parsed_result.data
                 if isinstance(raw_parsed, list) and raw_parsed and isinstance(raw_parsed[0], dict):
                     raw_parsed = raw_parsed[0]
                 if not parsed_result.ok or not isinstance(raw_parsed, dict):
-                    parse_error_msg = (
-                        f"parse_error: {parsed_result.error or 'response JSON is not an object'}"
-                        f"; raw={str(raw)[:120]!r}"
-                    )
-                else:
-                    raw_worthiness = raw_parsed.get("gif_worthiness")
-
-                if parse_error_msg is not None:
                     last_error = (
-                        f"{parse_error_msg} after {attempt + 1} attempt(s)"
+                        f"parse_error: {parsed_result.error or 'response JSON is not an object'}"
+                        f"; raw={str(raw)[:120]!r} after {attempt + 1} attempt(s)"
                     )
                     if attempt < 2:
                         time.sleep(retry_delay_s)
                         continue
                     return None, last_error
 
-                # Strict worthiness validation (seventh-review Task 2 Step 1).
+                raw_worthiness = raw_parsed.get("gif_worthiness")
                 worth = normalize_vlm_unit_score(raw_worthiness)
                 if worth is None:
                     last_error = (
@@ -230,34 +263,17 @@ def _score_vlm_frame(
                 if schema == "score":
                     # Two-tier coarse/refine: no caption to quality-gate.
                     # Worthiness validation and sex_act extraction stay strict.
-                    parsed = {
+                    parsed: dict[str, Any] = {
                         "caption": "",
                         "emotional_core": "?",
                         "aesthetic_notes": [],
                         "why_i_like_it": "",
                         "reason": "",
-                        "gif_worthiness": float(worth),
-                        "sex_act": sex_act_score(raw_parsed),
-                        "timestamp": timestamp,
-                        "path": frame_path,
                     }
-                    if calibrator is not None:
-                        apply_calibrated_worthiness(parsed, calibrator)
-                    return parsed, None
-
-                # Worth is valid - now run the quality-gate parser for caption
-                # and other non-critical fields.  parse_vlm_response will not
-                # raise because worth is already a valid finite number.
-                parsed = parse_vlm_response(raw)
-                if parsed.get("_parse_error"):
-                    last_error = (
-                        f"parse_error after {attempt + 1} attempt(s): "
-                        f"{parsed.get('_raw', '')[:120]}"
-                    )
-                    if attempt < 2:
-                        time.sleep(retry_delay_s)
-                        continue
-                    return None, last_error
+                else:
+                    # Full caption validation requires the original JSON object.
+                    # Only score extraction accepts the first element of a list.
+                    parsed = _clean_vlm_analysis(parsed_result.data)
 
                 parsed["gif_worthiness"] = float(worth)
                 parsed["sex_act"] = sex_act_score(raw_parsed)
@@ -269,11 +285,10 @@ def _score_vlm_frame(
 
             except Exception as e:
                 last_error = str(e)
-                if attempt == 2:
-                    return None, last_error
-                time.sleep(retry_delay_s)
+                if attempt < 2:
+                    time.sleep(retry_delay_s)
 
-        return None, last_error or "exhausted 3 retries"
+        return None, last_error
     finally:
         current_timings().observe_vlm(
             generated_tokens, (time.perf_counter() - started_at) * 1000.0
@@ -288,22 +303,24 @@ def collect_refine_timestamps(
     existing_timestamps,
     duration_s: float,
     max_frames: int = DEFAULT_MAX_REFINE_FRAMES,
-) -> list[int]:
+    preserve_fractional: bool = False,
+) -> list[float]:
     """Build extra refine timestamps around peaks, then cap the set.
 
     ``max_frames <= 0`` disables the cap.  The cap keeps 35B VLM refine
     from expanding into thousands of extra calls on dense adult scores.
     """
-    existing = {int(ts) for ts in existing_timestamps}
-    last = max(0, int(duration_s) - 1)
+    normalize = (lambda ts: round(float(ts), 3)) if preserve_fractional else int
+    existing = {normalize(ts) for ts in existing_timestamps}
+    upper_bound = duration_s if preserve_fractional else max(1, int(duration_s))
     step = max(1, int(interval))
     rad = max(0, int(radius))
-    refine_ts: set[int] = set()
+    refine_ts: set[float] = set()
     for ts in high_timestamps:
-        center = int(ts)
+        center = normalize(ts)
         for offset in range(-rad, rad + step, step):
-            new_ts = center + offset
-            if 0 <= new_ts <= last and new_ts not in existing:
+            new_ts = normalize(center + offset)
+            if 0 <= new_ts < upper_bound and new_ts not in existing:
                 refine_ts.add(new_ts)
     ordered = sorted(refine_ts)
     cap = int(max_frames)
@@ -381,7 +398,6 @@ def backfill_clip_captions(
             best.setdefault("caption", "")
             continue
         attempted += 1
-        payload = None
         try:
             payload = score_frame(best)
         except Exception:
@@ -435,9 +451,8 @@ def _score_frames_concurrent(
     worker_count = max(1, min(int(workers), len(frames)))
     completed = 0
     lock = threading.Lock()
-    results: list[_ScoredItem | None] = [None] * len(frames)
 
-    def _run(index: int, frame: dict) -> _ScoredItem:
+    def _run(frame: dict) -> _ScoredItem:
         nonlocal completed
         try:
             payload, error = score_one(frame)
@@ -447,22 +462,15 @@ def _score_frames_concurrent(
         with lock:
             completed += 1
             done = completed
-            results[index] = item
         if on_progress is not None:
             on_progress(done, len(frames), item)
         return item
 
     if worker_count == 1:
-        for index, frame in enumerate(frames):
-            _run(index, frame)
+        results = [_run(frame) for frame in frames]
     else:
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
-            futures = [
-                pool.submit(_run, index, frame)
-                for index, frame in enumerate(frames)
-            ]
-            for future in futures:
-                future.result()
+            futures = [pool.submit(_run, frame) for frame in frames]
+            results = [future.result() for future in futures]
 
-    ordered = [item for item in results if item is not None]
-    return sorted(ordered, key=lambda item: float(item.frame.get(timestamp_key) or 0))
+    return sorted(results, key=lambda item: float(item.frame.get(timestamp_key) or 0))

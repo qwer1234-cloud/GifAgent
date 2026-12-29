@@ -385,7 +385,7 @@ def write_shard_files(
             f"--size 必须在 {MIN_SHARD_SIZE}-{MAX_SHARD_SIZE} 之间，当前为 {size}"
         )
     interleaved = _round_robin(rows)
-    n_shards = math.ceil(len(interleaved) / size) if interleaved else 0
+    n_shards = math.ceil(len(interleaved) / size)
     targets = [
         _shard_path(sprint_root, f"{out_prefix}-{i + 1:03d}.input.jsonl")
         for i in range(n_shards)

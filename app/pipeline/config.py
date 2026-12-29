@@ -1,6 +1,8 @@
 """Frozen adaptive config extraction shared by direct and stage mode."""
 from __future__ import annotations
 
+from typing import Any
+
 from app.pipeline.export_gif import _palette_filters_for, _warn_once_on_indivisible_fps
 from app.pipeline.ranking import _quality_ranking_weights
 from app.quality_moe.config import QualityMoeConfig
@@ -12,15 +14,36 @@ from app.services.score_prompt import normalize_score_prompt_mode, normalize_sco
 # ---- Config extraction (shared by direct and stage mode) ----------
 
 DEFAULT_MAX_REFINE_FRAMES = 120
+DEFAULT_SAMPLING_MODE = "lighthouse_union"
+DEFAULT_RANKING_MODE = "base"
 
 
-def extract_config(config_data: dict) -> dict:
-    """Extract flat pipeline config from the full config dict."""
-    adaptive = config_data.get("adaptive", {}) or {}
-    pref_mem = config_data.get("preference_memory", {}) or {}
+def normalize_sampling_mode(value: object) -> str:
+    """Resolve the coarse sampling strategy, including historical snapshots."""
+    if value is None or value == "fixed":
+        return "timed"
+    if isinstance(value, str) and value in ("timed", "lighthouse_union"):
+        return value
+    raise ValueError("adaptive.sampling_mode must be 'timed' or 'lighthouse_union'")
+
+
+def normalize_ranking_mode(value: object) -> str:
+    if value is None:
+        return DEFAULT_RANKING_MODE
+    if isinstance(value, str) and value in (DEFAULT_RANKING_MODE, "favorite_similarity"):
+        return value
+    raise ValueError("adaptive.ranking_mode must be 'base' or 'favorite_similarity'")
+
+
+def extract_config(config_data: dict[str, Any], *, default_sampling_mode: str = "timed") -> dict[str, Any]:
+    """Read a frozen config. Snapshots predating sampling modes used the timed grid."""
+    adaptive = config_data.get("adaptive") or {}
+    pref_mem = config_data.get("preference_memory") or {}
     quality_moe = QualityMoeConfig.from_mapping(config_data)
     normalized_action, computed_action_hash = freeze_action_config(adaptive)
     config = {
+        "sampling_mode": normalize_sampling_mode(adaptive.get("sampling_mode", default_sampling_mode)),
+        "ranking_mode": normalize_ranking_mode(adaptive.get("ranking_mode")),
         "sample_interval": int(adaptive.get("sample_interval", 10)),
         "refine_interval": int(adaptive.get("refine_interval", 10)),
         "refine_radius": int(adaptive.get("refine_radius", 20)),
@@ -62,6 +85,7 @@ def extract_config(config_data: dict) -> dict:
         "embed_dedup_enabled": bool(
             adaptive.get("embedding_dedup_enabled", True)
         ),
+        "dedup_trace_enabled": adaptive.get("dedup_trace_enabled") is True,
         "temporal_dedup_enabled": bool(
             adaptive.get("temporal_dedup_enabled", True)
         ),
@@ -140,7 +164,7 @@ def extract_config(config_data: dict) -> dict:
             adaptive.get("score_calibration_enabled", False)
         ),
         "score_calibration_path": str(
-            adaptive.get("score_calibration_path", "") or ""
+            adaptive.get("score_calibration_path") or ""
         ),
         # 0 disables the dark-frame prefilter. Default 25 preserves legacy behavior.
         "min_brightness": float(adaptive.get("min_brightness", 25)),
@@ -174,9 +198,9 @@ def extract_config(config_data: dict) -> dict:
         "quality_moe": quality_moe.to_dict(),
         "quality_moe_config_hash": quality_moe.config_hash,
     }
-    cand_cap = config_data.get("candidate_capture", {}) or {}
-    cont_gate = config_data.get("continuity_gate", {}) or {}
-    curve_pref = cont_gate.get("curve_preference", {}) or {}
+    cand_cap = config_data.get("candidate_capture") or {}
+    cont_gate = config_data.get("continuity_gate") or {}
+    curve_pref = cont_gate.get("curve_preference") or {}
 
     from app.services.candidate_capture import (
         capture_config,
@@ -192,16 +216,16 @@ def extract_config(config_data: dict) -> dict:
     config["candidate_capture_config_hash"] = norm_capture["config_hash"]
     config["candidate_capture"] = norm_capture
     config["candidate_capture_evidence_root"] = str(
-        cand_cap.get("evidence_root", "data/candidate_evidence") or "data/candidate_evidence"
+        cand_cap.get("evidence_root") or "data/candidate_evidence"
     )
-    config["candidate_capture_db_path"] = str(cand_cap.get("db_path", "") or "")
+    config["candidate_capture_db_path"] = str(cand_cap.get("db_path") or "")
 
     config["continuity_gate_enabled"] = bool(cont_gate.get("enabled", False))
-    config["continuity_gate_mode"] = str(cont_gate.get("mode", "shadow") or "shadow")
+    config["continuity_gate_mode"] = str(cont_gate.get("mode") or "shadow")
     config["curve_preference_enabled"] = bool(curve_pref.get("enabled", False))
-    config["curve_preference_mode"] = str(curve_pref.get("mode", "shadow") or "shadow")
+    config["curve_preference_mode"] = str(curve_pref.get("mode") or "shadow")
     config["curve_shadow_model_version"] = str(
-        curve_pref.get("curve_shadow_model_version", "") or ""
+        curve_pref.get("curve_shadow_model_version") or ""
     )
 
     config["action_config_hash"] = computed_action_hash
@@ -241,13 +265,13 @@ def _optional_int(value: object) -> int | None:
     return value
 
 
-def _extract_direct_snapshot_config(config_data: dict) -> dict:
+def _extract_direct_snapshot_config(config_data: dict[str, Any]) -> dict[str, Any]:
     """Freeze direct-mode settings from the single config load at job start."""
-    return extract_config({
-        "adaptive": config_data.get("adaptive", {}) or {},
-        "preference_memory": config_data.get("preference_memory", {}) or {},
-        "quality_moe": config_data.get("quality_moe", {}) or {},
-        "candidate_capture": config_data.get("candidate_capture", {}) or {},
-        "continuity_gate": config_data.get("continuity_gate", {}) or {},
-        "curve_learning": config_data.get("curve_learning", {}) or {},
-    })
+    sections = (
+        "adaptive", "preference_memory", "quality_moe",
+        "candidate_capture", "continuity_gate", "curve_learning",
+    )
+    return extract_config(
+        {name: config_data.get(name) or {} for name in sections},
+        default_sampling_mode=DEFAULT_SAMPLING_MODE,
+    )

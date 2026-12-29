@@ -2,17 +2,16 @@
 from __future__ import annotations
 
 import os
+from typing import Any
 
-from PIL import Image
-
-from app.pipeline.stage_io import (
+from app.pipeline.stage_manifests import (
     _hash_artifact_id,
     _make_artifact,
     _read_upstream_manifest,
     _save_manifest,
 )
 from app.pipeline.timing import current_timings
-from app.services.frame_extract import extract_frames
+from app.services.frame_extract import extract_frames, mean_brightness
 
 
 def _stage_sample(video_path: str, frames_dir: str, work_dir: str, cfg: dict, inputs: dict, config_data: dict | None = None) -> dict:
@@ -29,10 +28,20 @@ def _stage_sample(video_path: str, frames_dir: str, work_dir: str, cfg: dict, in
     config_data = config_data or {}
     stage_id = config_data.get("_stage_id", "")
 
-    timestamps = list(range(SAMPLE_INTERVAL, int(total_duration), SAMPLE_INTERVAL))
+    timestamps: list[float] = list(range(SAMPLE_INTERVAL, int(total_duration), SAMPLE_INTERVAL))
+    sampling_arms = None
+    if cfg.get("sampling_mode") == "lighthouse_union":
+        from app.services.lighthouse import sample_lighthouse_union
+
+        try:
+            sampling_arms = sample_lighthouse_union(video_path, total_duration, timestamps, work_dir)
+        except Exception as exc:
+            print(f"  Lighthouse sampling failed: {exc}", flush=True)
+            raise
+        timestamps = sorted({ts for arm in sampling_arms.values() for ts in arm})
     print(f"  Sampling {len(timestamps)} timestamps")
 
-    sample_frames = []
+    sample_frames: list[dict[str, Any]] = []
     dark_dropped = 0
     # Canonical path: the frame path stored in frame_entries and hashed into
     # frame_entries[].artifact_id MUST use the same absolute representation
@@ -45,12 +54,12 @@ def _stage_sample(video_path: str, frames_dir: str, work_dir: str, cfg: dict, in
             workers=cfg.get("frame_extract_workers", 1),
         )
     for i, result in enumerate(extraction_results):
-        ts = int(result.timestamp_s)
+        ts = result.timestamp_s if sampling_arms is not None else int(result.timestamp_s)
+        if sampling_arms is not None and not result.ok:
+            continue
         if os.path.exists(result.path) and os.path.getsize(result.path) > 500:
             try:
-                img = Image.open(result.path).convert("L")
-                brightness = sum(img.getdata()) / max(1, img.width * img.height)
-                img.close()
+                brightness = mean_brightness(result.path)
                 if MIN_BRIGHTNESS <= 0 or brightness > MIN_BRIGHTNESS:
                     sample_frames.append({"path": result.path, "timestamp": ts})
                 else:
@@ -86,6 +95,8 @@ def _stage_sample(video_path: str, frames_dir: str, work_dir: str, cfg: dict, in
             for f in sample_frames
         ],
     }
+    if sampling_arms is not None:
+        manifest["sampling_arms"] = sampling_arms
     manifest_path = _save_manifest(work_dir, "sample", manifest)
 
     # Build explicit artifact list: manifest + each frame

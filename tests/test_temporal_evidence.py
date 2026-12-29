@@ -59,6 +59,53 @@ def test_overlapping_scans_decode_only_missing_samples(tmp_path: Path) -> None:
     assert [frame.sample_index for frame in second.frames] == list(range(16, 48))
 
 
+def test_revisiting_an_earlier_rank_window_reuses_the_same_frames(tmp_path: Path) -> None:
+    video = _write_cache_video(tmp_path / "rank-cache.mp4", hard_cut=True, fps=12)
+    cfg = TemporalScanConfig(fps=4.0, width=160)
+    cache = TemporalEvidenceCache()
+    keep = cache.scan(video, 0, 2.5, cfg)
+    cache.scan(video, 1.6, 3.5, cfg)
+    decoded = cache.decoded_frame_count
+    actual = cache.scan(video, 0, 2.5, cfg)
+    assert cache.decoded_frame_count == decoded
+    assert [f.sample_index for f in keep.frames] == [f.sample_index for f in actual.frames]
+    for a, b in zip(keep.frames, actual.frames, strict=True):
+        np.testing.assert_array_equal(a.gray, b.gray)
+        np.testing.assert_array_equal(a.hsv, b.hsv)
+    assert ([p.compensated_residual for p in actual.pairs]
+            == [p.compensated_residual for p in keep.pairs])
+
+
+def test_sparse_scan_materializes_only_selected_frames(monkeypatch, tmp_path: Path) -> None:
+    video = _write_cache_video(tmp_path / "sparse.mp4", hard_cut=False, fps=24)
+    real_capture = cv2.VideoCapture
+    materialized = []
+
+    class CountingCapture:
+        def __init__(self, *args):
+            self.inner = real_capture(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def read(self):
+            ok, frame = self.inner.read()
+            if ok:
+                materialized.append(True)
+            return ok, frame
+
+        def retrieve(self):
+            ok, frame = self.inner.retrieve()
+            if ok:
+                materialized.append(True)
+            return ok, frame
+
+    monkeypatch.setattr(cv2, "VideoCapture", CountingCapture)
+    evidence = TemporalEvidenceCache().scan(video, 0.0, 1.5, TemporalScanConfig(fps=4))
+    assert [frame.sample_index for frame in evidence.frames] == list(range(7))
+    assert len(materialized) == len(evidence.frames)
+
+
 def test_precomputed_evidence_matches_direct_transition_scan(tmp_path: Path) -> None:
     video = _write_cache_video(tmp_path / "hard-cut.mp4", hard_cut=True)
     cache = TemporalEvidenceCache()
@@ -143,9 +190,9 @@ def test_scan_retries_partial_decode_until_all_available_samples_are_present(
         def __getattr__(self, name: str) -> object:
             return getattr(self.inner, name)
 
-        def read(self) -> tuple[bool, np.ndarray | None]:
+        def grab(self) -> bool:
             self.reads += 1
-            return (False, None) if self.reads > 3 else self.inner.read()
+            return False if self.reads > 3 else self.inner.grab()
 
     def capture(*args: object, **kwargs: object) -> object:
         nonlocal calls

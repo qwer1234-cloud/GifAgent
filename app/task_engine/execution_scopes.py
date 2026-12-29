@@ -255,7 +255,7 @@ def register_scope(
     digest = _scope_digest_from_payload(payload)
 
     conn = repo.conn
-    if hasattr(conn, "in_transaction") and conn.in_transaction:
+    if conn.in_transaction:
         conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     try:

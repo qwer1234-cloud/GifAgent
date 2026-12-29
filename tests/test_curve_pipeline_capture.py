@@ -162,7 +162,7 @@ def _capture_cfg(video: Path, tmp_path: Path, runtime, **overrides) -> dict:
     return cfg
 
 
-def _run_rank_stage(video: Path, tmp_path: Path, cfg: dict) -> tuple[dict, Path]:
+def _run_rank_stage(video: Path, tmp_path: Path, cfg: dict, *, stage_id=None) -> tuple[dict, Path]:
     work = tmp_path / "work"
     export = tmp_path / "export"
     work.mkdir(parents=True, exist_ok=True)
@@ -220,7 +220,7 @@ def _run_rank_stage(video: Path, tmp_path: Path, cfg: dict) -> tuple[dict, Path]
             str(work),
             cfg,
             {"synthesize_manifest": [synth_ref]},
-            {},
+            {"_stage_id": stage_id} if stage_id else {},
         )
     finally:
         rank_dedup_stage._evaluate_quality_pipeline_candidates = original_quality
@@ -293,6 +293,119 @@ def test_capture_and_features_persisted_in_shared_rank_path(tmp_path):
 
 def _video_sha(video: Path) -> str:
     return hashlib.sha256(video.read_bytes()).hexdigest()
+
+
+def test_capture_retry_preserves_first_timing_and_independent_jobs_are_distinct(tmp_path):
+    from dataclasses import replace
+
+    class SlowRuntime(FakeCurveRuntime):
+        def evaluate_video(self, *args, **kwargs):
+            return tuple(replace(row, wall_clock_ms=2.0)
+                         for row in super().evaluate_video(*args, **kwargs))
+
+    video = _synthetic_video(tmp_path)
+    cfg = _capture_cfg(video, tmp_path, FakeCurveRuntime(), curve_preference_mode="active")
+    first, _ = _run_rank_stage(video, tmp_path / "first", cfg, stage_id="stage-a")
+    before = _capture_rows(cfg["candidate_capture_db_path"])
+    assert len(before) == first["clip_count"] == 2
+    cfg["curve_source_runtime"] = SlowRuntime()
+    retry, _ = _run_rank_stage(video, tmp_path / "retry", cfg, stage_id="stage-a")
+    assert retry["clip_count"] == 2
+    assert retry["candidate_capture"]["failed_preexport_keys"] == []
+    assert _capture_rows(cfg["candidate_capture_db_path"]) == before
+    for row in before:
+        raw = Path(row["payload_path"]).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == row["payload_sha256"]
+        assert json.loads(raw)["source_feature"]["wall_clock_ms"] == 1.0
+
+    other, _ = _run_rank_stage(video, tmp_path / "other", cfg, stage_id="stage-b")
+    assert other["clip_count"] == 2
+    a, b = ({c["analysis_record_id"] for c in r["clips"]} for r in (first, other))
+    assert not a.intersection(b)
+    assert len(_capture_rows(cfg["candidate_capture_db_path"])) == 4
+
+
+def test_capture_retry_cannot_hide_non_timing_changes(tmp_path):
+    from dataclasses import replace
+
+    class ChangedRuntime(FakeCurveRuntime):
+        def evaluate_video(self, *args, **kwargs):
+            rows = super().evaluate_video(*args, **kwargs)
+            return (replace(rows[0], wall_clock_ms=2.0, input_hash="f" * 64), *rows[1:])
+
+    video = _synthetic_video(tmp_path)
+    cfg = _capture_cfg(video, tmp_path, FakeCurveRuntime(), curve_preference_mode="active")
+    first, _ = _run_rank_stage(video, tmp_path / "first", cfg)
+    cfg["curve_source_runtime"] = ChangedRuntime()
+    retry, _ = _run_rank_stage(video, tmp_path / "retry", cfg)
+    assert first["clip_count"] == 2 and retry["clip_count"] == 1
+    assert len(retry["candidate_capture"]["failed_preexport_keys"]) == 1
+    for row in _capture_rows(cfg["candidate_capture_db_path"]):
+        if row["capture_status"] == "CAPTURED":
+            assert json.loads(Path(row["payload_path"]).read_bytes())["source_feature"]["input_hash"] == "i" * 64
+
+
+@pytest.mark.parametrize("mode", ["active", "shadow"])
+@pytest.mark.parametrize("damage", ["missing", "corrupt", "flagged"])
+def test_replayed_capture_needing_repair_is_not_linked_or_used_as_valid(tmp_path, mode, damage):
+    video = _synthetic_video(tmp_path)
+    cfg = _capture_cfg(video, tmp_path, FakeCurveRuntime(), curve_preference_mode=mode)
+    first, _ = _run_rank_stage(video, tmp_path / "first", cfg)
+    assert first["clip_count"] == 2
+    db_path = cfg["candidate_capture_db_path"]
+    victim = _capture_rows(db_path)[0]
+    path = Path(victim["payload_path"])
+    if damage == "missing":
+        path.unlink()
+    elif damage == "corrupt":
+        path.write_bytes(b"corrupt")
+    else:
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE candidate_analysis_records SET capture_status='NEEDS_REPAIR' WHERE record_id=?",
+                       (victim["record_id"],))
+
+    retry, _ = _run_rank_stage(video, tmp_path / "retry", cfg)
+    assert retry["candidate_capture"]["captured"] == 1
+    assert retry["candidate_capture"]["failed_preexport_keys"] == [victim["preexport_key"]]
+    assert all(c.get("analysis_record_id") != victim["record_id"] for c in retry["clips"])
+    if mode == "active":
+        assert retry["clip_count"] == 1
+    else:
+        assert retry["clip_count"] == 2
+        assert {c["capture_status"] for c in retry["clips"]} == {"NEEDS_REPAIR", "CAPTURED"}
+    assert any(row["capture_status"] == "NEEDS_REPAIR" for row in _capture_rows(db_path))
+
+
+def test_all_active_evidence_lost_is_not_a_successful_empty_video(tmp_path):
+    video = _synthetic_video(tmp_path)
+    cfg = _capture_cfg(video, tmp_path, FakeCurveRuntime(), curve_preference_mode="active")
+    _run_rank_stage(video, tmp_path / "first", cfg)
+    for row in _capture_rows(cfg["candidate_capture_db_path"]):
+        Path(row["payload_path"]).unlink()
+    with pytest.raises(RuntimeError, match="capture"):
+        _run_rank_stage(video, tmp_path / "retry", cfg)
+
+
+def test_favorite_selection_event_records_the_final_export_rank(tmp_path, monkeypatch):
+    from app.services import favorite_rank
+
+    video = _synthetic_video(tmp_path)
+    cfg = _capture_cfg(video, tmp_path, FakeCurveRuntime(), ranking_mode="favorite_similarity", max_output=1)
+
+    def reverse_order(clips, **_kwargs):
+        assert len(clips) > 1
+        return [dict(clip) for clip in reversed(clips)], {"status": "applied"}
+
+    monkeypatch.setattr(favorite_rank, "rerank_with_favorites", reverse_order)
+    manifest, _ = _run_rank_stage(video, tmp_path, cfg)
+    with sqlite3.connect(cfg["candidate_capture_db_path"]) as db:
+        selected = db.execute(
+            "SELECT payload_path FROM candidate_analysis_events WHERE event_kind='selected'"
+        ).fetchall()
+    assert len(selected) == len(manifest["clips"]) == 1
+    event = json.loads(Path(selected[0][0]).read_bytes())
+    assert event["clip_id"] == manifest["clips"][0]["clip_id"]
+    assert event["rank"] == manifest["clips"][0]["rank"] == 1
 
 
 def test_disabled_capture_makes_no_db_or_runtime_calls(tmp_path):
@@ -453,6 +566,7 @@ def test_publication_link_uses_actual_candidate_and_gif_hash(tmp_path):
 
 
 def test_publication_link_failure_marks_needs_repair(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     from app.services import library_ingest as ingest_module
     from app.services.candidate_capture import persist_capture
     from app.services.library_ingest import ingest_published_clips
@@ -562,10 +676,11 @@ def test_disabled_run_is_field_identical_to_legacy_shape(tmp_path):
             assert forbidden not in clip
 
 
-def test_tampered_capture_payload_fails_closed_at_ingest(tmp_path):
+def test_tampered_capture_payload_fails_closed_at_ingest(tmp_path, monkeypatch):
     """P1 remediation: a capture JSON modified on disk must not contribute
     features to the training ledger -- the hash check rolls back the
     publication link and marks the record NEEDS_REPAIR."""
+    monkeypatch.chdir(tmp_path)
     import sqlite3 as _sqlite3
 
     from app.services.candidate_capture import persist_capture

@@ -1,5 +1,6 @@
 import json
 import hashlib
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +10,38 @@ from app.pipeline.stages import gif_clip as gif_clip_stage
 from app.pipeline.stages import rank_dedup as rank_dedup_stage
 from app.services.gif_windows import build_export_window
 from scripts import test_video_adaptive
+
+
+@pytest.mark.parametrize(("rate", "selection"), [
+    ("24000/1001", "null"),
+    ("60", "null"),
+    ("60", "select='if(lt(t,0.5),1,not(mod(n,3)))'"),
+])
+def test_webp_keeps_source_frame_timestamps(tmp_path, rate, selection):
+    from PIL import Image
+    from app.pipeline.export_gif import webp_window_command
+    from app.quality_moe.repair import build_ffmpeg_filter
+
+    source = tmp_path / "source.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=s=120x80:r={rate}:d=1",
+        "-vf", selection, "-fps_mode", "vfr", "-c:v", "ffv1", str(source),
+    ], check=True)
+    timestamps = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "frame=best_effort_timestamp_time", "-of", "csv=p=0", str(source),
+    ], text=True)
+    expected_ms = [round(float(t) * 1000) for t in timestamps.splitlines()]
+    output = tmp_path / "clip.webp"
+    filters = build_ffmpeg_filter(None, fps=None, max_width=120)
+    cmd = webp_window_command(str(source), 0, 1, filters)
+    subprocess.run([*cmd, str(output)], capture_output=True, check=True)
+    with Image.open(output) as animation:
+        assert animation.n_frames == len(expected_ms)
+        for i, timestamp in enumerate(expected_ms):
+            animation.seek(i)
+            animation.load()
+            assert animation.info["timestamp"] == timestamp
 
 
 def _synthesize_artifact_ref(path: str) -> dict:
@@ -213,7 +246,7 @@ def test_staged_export_uses_the_bounded_shared_window(tmp_path, monkeypatch):
         return SimpleNamespace(success=True, size_bytes=6, error=None)
 
     monkeypatch.setattr(
-        gif_clip_stage, "run_gif_export_attempt", fake_export_attempt
+        gif_clip_stage, "run_webp_export_attempt", fake_export_attempt
     )
     frames_dir = tmp_path / "frames"
     export_dir = tmp_path / "exports"
@@ -231,7 +264,7 @@ def test_staged_export_uses_the_bounded_shared_window(tmp_path, monkeypatch):
         inputs={"rank_dedup_manifest": [{"path": "ignored"}]},
     )
 
-    assert float(captured_attempts[0]["palette_command"][5]) == 5.0
+    assert float(captured_attempts[0]["command"][5]) == 5.0
     manifest = json.loads((work_dir / "gif_clip_long-clip_manifest.json").read_text())
     assert manifest["start_ts"] == 18.0
     assert manifest["end_ts"] == 23.0
@@ -259,7 +292,7 @@ def test_staged_export_preserves_guarded_split_window(tmp_path, monkeypatch):
         Path(kwargs["output_path"]).write_bytes(b"GIF89a")
         return SimpleNamespace(success=True, size_bytes=6, error=None)
 
-    monkeypatch.setattr(gif_clip_stage, "run_gif_export_attempt", fake_export_attempt)
+    monkeypatch.setattr(gif_clip_stage, "run_webp_export_attempt", fake_export_attempt)
     frames_dir = tmp_path / "frames"
     export_dir = tmp_path / "exports"
     work_dir = tmp_path / "work"
@@ -273,8 +306,8 @@ def test_staged_export_preserves_guarded_split_window(tmp_path, monkeypatch):
         clip_id="guarded-split", inputs={"rank_dedup_manifest": [{"path": "ignored"}]},
     )
 
-    assert float(captured_attempts[0]["palette_command"][3]) == 11.0
-    assert float(captured_attempts[0]["palette_command"][5]) == 2.0
+    assert float(captured_attempts[0]["command"][3]) == 11.0
+    assert float(captured_attempts[0]["command"][5]) == 2.0
     manifest = json.loads((work_dir / "gif_clip_guarded-split_manifest.json").read_text())
     assert manifest["start_ts"] == 11.0
     assert manifest["end_ts"] == 13.0
@@ -303,8 +336,8 @@ def test_direct_action_export_uses_exact_guarded_window_capped_at_twenty_seconds
     )
 
     captured_attempts = result["_fixture_export_attempts"]
-    assert float(captured_attempts[0]["palette_command"][3]) == 2.0
-    assert float(captured_attempts[0]["palette_command"][5]) == 20.0
+    assert float(captured_attempts[0]["command"][3]) == 2.0
+    assert float(captured_attempts[0]["command"][5]) == 20.0
     assert result["top_clips"][0]["start_ts"] == 2.0
     assert result["top_clips"][0]["end_ts"] == 22.0
     assert result["top_clips"][0]["duration"] <= 20.0
@@ -403,6 +436,48 @@ def test_direct_and_staged_action_splits_match_before_ranking(
     assert len({clip["clip_id"] for clip in staged["clips"]}) == 2
     assert len(seen_caches) == 2
     assert seen_caches[0] is not seen_caches[1]
+
+
+@pytest.mark.parametrize(
+    ("extension", "audio_codec"), [("mp4", "aac"), ("mkv", "pcm_s16le")]
+)
+def test_rank_limits_scan_to_video_track_when_audio_lasts_longer(
+    tmp_path, monkeypatch, extension, audio_codec
+):
+    from app.pipeline.export_gif import _temporal_media_duration
+    from tests.test_adaptive_direct_action import _materialization
+    from tests.test_adaptive_direct_transition import _cfg
+
+    source = tmp_path / f"tail.{extension}"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=30:d=3",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:d=4", "-c:v", "libx264", "-c:a", audio_codec,
+        str(source),
+    ], check=True)
+    synth_path = tmp_path / "synthesize_manifest.json"
+    synth_path.write_text(json.dumps({
+        "schema_version": 1,
+        "stage": "synthesize",
+        "clips": [{
+            "start_ts": 2.8, "end_ts": 2.8, "best_frame_ts": 2.8,
+            "frame_count": 1, "gif_worthiness": 0.9,
+        }],
+        "scored_frames": [],
+    }), encoding="utf-8")
+    scan_limits = []
+
+    def capture_scan_limit(**kwargs):
+        scan_limits.append(kwargs["total_duration_s"])
+        return _materialization(())
+
+    monkeypatch.setattr(rank_dedup_stage, "materialize_action_candidates", capture_scan_limit)
+    cfg = _cfg()
+    rank_dedup_stage._stage_rank_dedup(
+        str(source), str(tmp_path), str(tmp_path), cfg,
+        {"synthesize_manifest": [_synthesize_artifact_ref(str(synth_path))]},
+    )
+    expected = _temporal_media_duration(3.0, cfg["transition_scan_fps"])
+    assert scan_limits == [pytest.approx(expected)]
 
 
 def test_empty_staged_rank_derives_canonical_action_hash(

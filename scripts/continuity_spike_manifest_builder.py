@@ -514,7 +514,7 @@ def build_gif_manifest(output: Path, db_path: Path) -> None:
             with Image.open(artifact) as image:
                 width, height = image.size
                 frames = getattr(image, "n_frames", 1)
-                per_frame_ms = image.info.get("duration", 100) or 100
+                per_frame_ms = image.info.get("duration") or 100
         except Exception:
             continue
         duration_s = frames * per_frame_ms / 1000.0

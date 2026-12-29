@@ -186,7 +186,7 @@ def test_adaptive_exporter_uses_attempt_result_counts_and_nonzero_failure_exit()
     )
 
     # The export attempt call moved to the shared gif_clip stage handler.
-    assert "run_gif_export_attempt(" in gif_clip_source
+    assert "run_webp_export_attempt(" in gif_clip_source
     assert '"gif_attempted": gif_attempted' in source
     assert '"gif_succeeded": gif_succeeded' in source
     assert '"gif_failed": gif_failed' in source

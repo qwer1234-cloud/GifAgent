@@ -225,11 +225,11 @@ def validate_rank_manifest_with_db_lineage(
         raise ValueError("rank_dedup_manifest SHA-256 mismatch")
     try:
         preview = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        preview = None
-    if not isinstance(preview, dict) or preview.get("schema_version") != 2 or (
-        "quality_moe" not in preview
-    ):
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in rank_dedup_manifest: {exc}") from exc
+    if not isinstance(preview, dict):
+        raise ValueError("rank_dedup_manifest must be a JSON object")
+    if preview.get("schema_version") != 2 or "quality_moe" not in preview:
         return validate_manifest_json(
             raw_bytes, "rank_dedup_manifest", expected_stage="rank_dedup"
         )
@@ -256,65 +256,51 @@ def validate_rank_manifest_with_db_lineage(
     )
 
 
-def _assert_zero_clip_proven(conn: sqlite3.Connection, video_id: str) -> None:
-    """P1-1 (fifth-review §5): prove a zero-clip materialize came from a
-    real rank_dedup manifest that declared ``clip_count=0``.
-
-    Without this check, a lost gif_clip fan-out (e.g. partial migration or
-    manual recovery) would silently look like a zero-clip success.  Raises
-    ``ValueError`` if no rank_dedup manifest exists or if its declared
-    clip_count is non-zero.
-    """
+def rank_manifest_row(conn: sqlite3.Connection, video_id: str) -> sqlite3.Row:
+    """Find the registered ranking without loading its media or large sidecars."""
     row = conn.execute(
-        """SELECT a.*, s.status AS stage_status, s.stage_name AS ref_stage_name
-           FROM task_artifacts a
-           JOIN task_stages s ON a.stage_id = s.stage_id
+        """SELECT a.artifact_id, a.path, a.sha256 FROM task_artifacts a
+           JOIN task_stages s ON a.stage_id=s.stage_id AND a.video_id=s.video_id
            WHERE a.video_id=? AND a.artifact_kind='rank_dedup_manifest'
+             AND a.stage_name='rank_dedup' AND s.stage_name='rank_dedup'
              AND s.status='succeeded'
            ORDER BY a.created_at DESC LIMIT 1""",
         (video_id,),
     ).fetchone()
     if row is None:
-        raise ValueError(
-            f"Cannot prove zero-clip for video {video_id!r}: no succeeded "
-            f"rank_dedup_manifest artifact found"
-        )
-    if row["ref_stage_name"] != "rank_dedup":
-        raise ValueError(
-            f"rank_dedup_manifest for video {video_id!r} belongs to "
-            f"stage {row['ref_stage_name']!r}, not 'rank_dedup'"
-        )
+        raise ValueError(f"No succeeded rank_dedup_manifest for video {video_id!r}")
+    return row
 
-    # Build ArtifactRef and strictly validate file integrity.
-    ref = ArtifactRef(
-        artifact_id=row["artifact_id"],
-        job_id=row["job_id"],
-        video_id=row["video_id"],
-        stage_name=row["stage_name"],
-        clip_id=row["clip_id"],
-        path=row["path"],
-        sha256=row["sha256"],
-        size_bytes=row["size_bytes"],
-        provenance_json=row["provenance_json"],
-        stage_id=row["stage_id"] or "",
-        artifact_kind=row["artifact_kind"],
-    )
-    validate_artifact_strict(ref)
 
-    # Validate the manifest JSON schema and stage.
-    manifest_path = Path(ref.path)
-    raw = manifest_path.read_bytes()
-    manifest = validate_rank_manifest_with_db_lineage(conn, video_id, raw)
+def read_rank_for_fanout(
+    conn: sqlite3.Connection, video_id: str, row: sqlite3.Row,
+) -> dict:
+    """Use the validated document itself, including v2 ledger checks."""
+    try:
+        raw = Path(row["path"]).read_bytes()
+        return validate_rank_manifest_with_db_lineage(conn, video_id, raw)
+    except OSError as exc:
+        raise ValueError(f"Cannot read rank_dedup_manifest for {video_id!r}: {exc}") from exc
 
-    declared = manifest.get("clip_count")
-    clips = manifest.get("clips", [])
-    if declared is None:
-        declared = len(clips)
-    if declared != 0 or clips:
+
+def _check_rank_fanout(conn: sqlite3.Connection, video_id: str, rows: list[sqlite3.Row]) -> None:
+    # Legacy imported videos can contain only gif_clip stages, with no
+    # ranking lineage at all. An empty result still requires positive proof.
+    if rows and not conn.execute(
+        """SELECT 1 FROM task_stages WHERE video_id=? AND stage_name='rank_dedup'
+           UNION ALL SELECT 1 FROM task_artifacts
+           WHERE video_id=? AND artifact_kind='rank_dedup_manifest' LIMIT 1""",
+        (video_id, video_id),
+    ).fetchone():
+        return
+    manifest = read_rank_for_fanout(conn, video_id, rank_manifest_row(conn, video_id))
+    expected = {clip["clip_id"] for clip in manifest["clips"]}
+    actual = {row["clip_id"] for row in rows}
+    if len(actual) != len(rows) or actual != expected:
         raise ValueError(
-            f"rank_dedup_manifest for video {video_id!r} declares "
-            f"clip_count={declared} (len(clips)={len(clips)}); cannot treat "
-            f"as zero-clip while gif_clip fan-out produced no stages"
+            f"gif_clip stages disagree with rank_dedup_manifest for {video_id!r}: "
+            f"missing={len(expected - actual)}, unknown={len(actual - expected)}, "
+            f"duplicates={len(rows) - len(actual)}"
         )
 
 
@@ -361,16 +347,6 @@ def resolve_materialize_inputs(
         (video_id,),
     ).fetchall()
 
-    # No gif_clip stages at all -> the explicit zero-clip path.  But the
-    # resolver must PROVE this came from a rank_dedup manifest that
-    # declared clip_count=0; otherwise a lost fan-out would silently
-    # become a false zero-clip success.
-    if not all_clip_rows:
-        _assert_zero_clip_proven(conn, video_id)
-        return MaterializeInputs(
-            artifacts={}, stage_statuses=(), zero_clip=True,
-        )
-
     # Reject any non-terminal gif_clip: fan-out is not finished and the
     # materialize stage must not resolve inputs yet.
     non_terminal = [r for r in all_clip_rows
@@ -385,6 +361,11 @@ def resolve_materialize_inputs(
             f"wait for fan-out to finish"
         )
 
+    # Recheck the complete set independently before publication. This must
+    # include failed/cancelled stages and bypass the scheduler's cache.
+    _check_rank_fanout(conn, video_id, all_clip_rows)
+    if not all_clip_rows:
+        return MaterializeInputs(artifacts={}, stage_statuses=(), zero_clip=True)
     stage_rows = all_clip_rows
 
     # Fetch artifacts for the SUCCEEDED stages only (failed/cancelled/

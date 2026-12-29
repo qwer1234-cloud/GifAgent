@@ -3,6 +3,7 @@
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Sequence
 
 
@@ -25,8 +26,9 @@ def format_gif_export_line(
     """Return the stable, human-readable log line for one GIF attempt."""
     size_kb = size_bytes // 1024
     merge_state = "merged" if merged else "single"
+    file_format = Path(output_path).suffix.lstrip(".").upper() or "GIF"
     line = (
-        f"[GIF {index}/{total}] video={video_name} status={status} "
+        f"[{file_format} {index}/{total}] video={video_name} status={status} "
         f"path={output_path} score={worthiness:.2f} duration={duration_s:.1f}s "
         f"timestamp={timestamp_s}s merge={merge_state} frames={frame_count} "
         f"size={size_kb}KB emotion={emotional_core}"
@@ -60,6 +62,25 @@ class GifExportAttemptResult:
     success: bool
     size_bytes: int = 0
     error: str = ""
+
+
+def run_webp_export_attempt(*, command: Sequence[str], output_path: str) -> GifExportAttemptResult:
+    """Expose the new clip only after FFmpeg has finished writing it."""
+    target = Path(output_path)
+    try:
+        with TemporaryDirectory(dir=target.parent) as tmp:
+            encoded = Path(tmp) / "clip.webp"
+            subprocess.run([*command, str(encoded)], check=True, capture_output=True, timeout=600)
+            size = encoded.stat().st_size
+            if size == 0:
+                return GifExportAttemptResult(False, error="empty WebP output")
+            encoded.replace(target)
+            return GifExportAttemptResult(True, size_bytes=size)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"").decode(errors="replace").strip().splitlines()
+        return GifExportAttemptResult(False, error=detail[-1] if detail else str(exc))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return GifExportAttemptResult(False, error=str(exc))
 
 
 def run_gif_export_attempt(

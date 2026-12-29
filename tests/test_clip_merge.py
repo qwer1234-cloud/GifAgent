@@ -13,6 +13,15 @@ def _f(ts: float, worth: float) -> dict:
     }
 
 
+def test_merge_uses_original_intensity_weighting_with_mixed_legacy_scores():
+    frames = [_f(0, 90), _f(1, .95)]
+    frames[0]["sex_act"] = 1.0
+    clips = merge_scored_frames_into_clips(
+        frames, merge_gap=5, merge_score_threshold=.5,
+    )
+    assert clips[0]["best_frame_ts"] == 0
+
+
 def test_dense_high_scores_split_by_max_span():
     # Every 5s at 0.55 for 100s would previously become one mega-clip.
     frames = [_f(float(t), 0.55) for t in range(0, 100, 5)]

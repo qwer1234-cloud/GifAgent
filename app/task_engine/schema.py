@@ -5,6 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 from pathlib import Path
+from app.runtime_lock import connect_database
 
 DEFAULT_DB_PATH = "data/task_state.db"
 SCHEMA_VERSION = 5
@@ -463,7 +464,7 @@ def connect_task_db(path: str | Path | None = None) -> sqlite3.Connection:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=30)
+    conn = connect_database(path, timeout=30)
     # busy_timeout must be set before any potentially locking PRAGMA.
     conn.execute("PRAGMA busy_timeout=30000")
     # ``PRAGMA journal_mode`` does not honor the busy handler, and another

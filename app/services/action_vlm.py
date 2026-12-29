@@ -62,7 +62,7 @@ def _as_rgb(frame: TemporalFrame) -> Image.Image:
     gray = np.asarray(frame.gray)
     if gray.ndim != 2:
         raise ValueError("temporal frame gray image must be two-dimensional")
-    return Image.fromarray(gray.astype(np.uint8, copy=False), mode="L").convert("RGB")
+    return Image.fromarray(gray.astype(np.uint8, copy=False)).convert("RGB")
 
 
 def build_action_contact_sheet(

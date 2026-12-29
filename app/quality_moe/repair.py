@@ -626,13 +626,13 @@ def recipe_to_safe_filters(recipe: RepairRecipe) -> tuple[str, ...]:
     )
 
 
-def build_ffmpeg_filter(recipe: RepairRecipe | None, *, fps: int, max_width: int) -> str:
-    """Build the one safe prefix shared by palette creation and GIF encoding."""
-    if isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= _MAX_FPS:
+def build_ffmpeg_filter(recipe: RepairRecipe | None, *, fps: int | None, max_width: int) -> str:
+    """Build the export filters. A missing frame rate preserves source timing."""
+    if fps is not None and (type(fps) is not int or not 1 <= fps <= _MAX_FPS):
         raise ValueError(f"fps must be an integer in [1, {_MAX_FPS}]")
     if isinstance(max_width, bool) or not isinstance(max_width, int) or not 1 <= max_width <= _MAX_WIDTH:
         raise ValueError(f"max_width must be an integer in [1, {_MAX_WIDTH}]")
-    filters = [f"fps={fps}"]
+    filters = [] if fps is None else [f"fps={fps}"]
     if recipe is not None:
         filters.extend(recipe_to_safe_filters(recipe))
     filters.append(f"scale={max_width}:-1:flags=lanczos")

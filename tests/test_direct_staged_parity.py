@@ -16,11 +16,14 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from app.pipeline import ranking as pipeline_ranking
 from app.pipeline.stage_io import _load_manifest
 from app.pipeline.stages import (
     discover as discover_stage,
     gif_clip as gif_clip_stage,
+    materialize as materialize_stage,
     rank_dedup as rank_dedup_stage,
     refine as refine_stage,
     sample as sample_stage,
@@ -59,7 +62,9 @@ def _patch_llm(monkeypatch):
     monkeypatch.setattr(llm_client, "generate_llm_text", forbidden_llm)
 
 
-def _run_staged_chain(root: Path, monkeypatch, *, max_output: int = 2) -> dict:
+def _run_staged_chain(
+    root: Path, monkeypatch, *, max_output: int = 2, ranking_mode: str = "base",
+) -> dict:
     """Run the eight stage handlers in-process, threading real manifests."""
     work = root / "work"
     frames = work / "frames"
@@ -71,6 +76,7 @@ def _run_staged_chain(root: Path, monkeypatch, *, max_output: int = 2) -> dict:
 
     cfg = _cfg()
     cfg["max_output"] = max_output
+    cfg["ranking_mode"] = ranking_mode
     config_data = {
         "vlm": {
             "provider": "ollama", "model": "llava:13b",
@@ -101,13 +107,15 @@ def _run_staged_chain(root: Path, monkeypatch, *, max_output: int = 2) -> dict:
         return SimpleNamespace(success=True, size_bytes=6, error=None)
 
     monkeypatch.setattr(
-        gif_clip_stage, "run_gif_export_attempt", fake_export_attempt
+        gif_clip_stage, "run_webp_export_attempt", fake_export_attempt
     )
 
     ranker_inputs: list = []
 
     def fake_ranker(clips, _score):
         ranker_inputs.extend(clips)
+        for clip in clips:
+            clip["final_score"] = 0.0
         return sorted(clips, key=lambda clip: clip["gif_worthiness"], reverse=True)
 
     monkeypatch.setattr(
@@ -189,6 +197,7 @@ def _run_staged_chain(root: Path, monkeypatch, *, max_output: int = 2) -> dict:
     )
 
     gif_manifests = []
+    gif_inputs = {"gif_file": [], "gif_clip_manifest": []}
     # _write_rank_candidate_ledger hashed the ledger under the stage_id the
     # rank stage derived from config_data (no _stage_id -> standalone default).
     ledger_ref = manifest_ref(
@@ -197,7 +206,7 @@ def _run_staged_chain(root: Path, monkeypatch, *, max_output: int = 2) -> dict:
         "standalone-rank-stage",
     )
     for clip in rank_manifest.get("clips", []):
-        gif_clip_stage._stage_gif_clip(
+        gif_out = gif_clip_stage._stage_gif_clip(
             str(video), str(frames), str(export), str(work), cfg,
             clip_id=clip["clip_id"],
             inputs={
@@ -207,6 +216,17 @@ def _run_staged_chain(root: Path, monkeypatch, *, max_output: int = 2) -> dict:
             },
         )
         gif_manifests.append(_load_manifest(str(work), f"gif_clip_{clip['clip_id']}"))
+        for artifact in gif_out["_artifacts"]:
+            gif_inputs[artifact["artifact_kind"]].insert(0, artifact)
+
+    result = None
+    if ranking_mode == "favorite_similarity":
+        materialized = materialize_stage._stage_materialize(
+            str(video), str(export), str(work), cfg, gif_inputs,
+            {"export_base_dir": str(root / "formal")},
+        )
+        result = next(a for a in materialized["_artifacts"] if a["artifact_kind"] == "result")
+        result = json.loads(Path(result["path"]).read_bytes())
 
     return {
         "vlm_manifest": vlm_manifest,
@@ -215,7 +235,71 @@ def _run_staged_chain(root: Path, monkeypatch, *, max_output: int = 2) -> dict:
         "gif_manifests": gif_manifests,
         "ranker_inputs": ranker_inputs,
         "captured_exports": captured_exports,
+        "result": result,
     }
+
+
+@pytest.mark.parametrize(("ranking_mode", "status", "max_output"), [
+    ("base", None, 1),
+    ("favorite_similarity", "fallback", 1),
+    ("favorite_similarity", "applied", 1),
+    ("favorite_similarity", "applied", 2),
+])
+def test_favorite_ranking_preserves_pipeline_parity_and_export_windows(
+    tmp_path, monkeypatch, ranking_mode, status, max_output,
+):
+    from app.services import favorite_rank
+
+    _patch_llm(monkeypatch)
+    runs = []
+
+    def rank_favorites(clips, *, video_path, windows):
+        runs.append(windows)
+        if status == "fallback":
+            return clips, {"status": "fallback", "reason": "no_references"}
+        ordered = [dict(clip, favorite_rank_score=0.75) for clip in reversed(clips)]
+        return ordered, {"status": "applied"}
+
+    monkeypatch.setattr(favorite_rank, "rerank_with_favorites", rank_favorites)
+    direct_root = tmp_path / "direct"
+    direct_root.mkdir()
+    direct = _run_direct_pipeline_fixture(
+        direct_root, monkeypatch, max_output=max_output,
+        cfg_overrides={"ranking_mode": ranking_mode},
+    )
+    staged = _run_staged_chain(
+        tmp_path / "staged", monkeypatch, max_output=max_output, ranking_mode=ranking_mode,
+    )
+
+    def export_windows(clips):
+        return [(clip["start_ts"], clip["end_ts"]) for clip in clips]
+
+    assert direct["ranking_mode"] == staged["rank_out"]["ranking_mode"] == ranking_mode
+    assert export_windows(direct["top_clips"]) == export_windows(staged["gif_manifests"])
+    if ranking_mode == "base":
+        assert not runs
+        assert "favorite_ranking" not in direct
+        return
+
+    assert len(runs) == 2
+    assert runs[0] == runs[1]
+    assert len(runs[0]) == 2
+    expected = list(reversed(runs[0])) if status == "applied" else runs[0]
+    assert export_windows(direct["top_clips"]) == expected[:max_output]
+    diagnostic = direct["favorite_ranking"]
+    assert diagnostic == staged["rank_out"]["favorite_ranking"] == staged["result"]["favorite_ranking"]
+    assert diagnostic["status"] == status
+    assert diagnostic["candidate_count"] == 2
+    assert export_windows(staged["result"]["succeeded"]) == expected[:max_output]
+    assert [clip["rank"] for clip in staged["result"]["succeeded"]] == list(range(1, max_output + 1))
+    if status == "applied":
+        assert all(clip["favorite_rank_score"] == 0.75 for clip in direct["top_clips"])
+        assert all(clip["final_score"] == 0.0 for clip in staged["result"]["succeeded"])
+    else:
+        assert diagnostic["reason"] == "no_references"
+    if max_output == 2:
+        chronologically = sorted(direct["top_clips"], key=lambda clip: clip["start_ts"])
+        assert [clip["export_sequence"] for clip in chronologically] == [1, 2]
 
 
 def test_direct_and_staged_parity(tmp_path, monkeypatch):

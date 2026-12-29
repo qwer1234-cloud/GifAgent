@@ -180,7 +180,7 @@ def _run_direct_pipeline_fixture(
         Path(kwargs["output_path"]).write_bytes(b"GIF89a")
         return SimpleNamespace(success=True, size_bytes=6, error=None)
 
-    monkeypatch.setattr(gif_clip_stage, "run_gif_export_attempt", fake_export_attempt)
+    monkeypatch.setattr(gif_clip_stage, "run_webp_export_attempt", fake_export_attempt)
     monkeypatch.setattr(
         pipeline_ranking,
         "compute_text_embedding",
@@ -194,6 +194,8 @@ def _run_direct_pipeline_fixture(
 
     def fake_ranker(clips, _score):
         ranker_inputs.extend(clips)
+        for clip in clips:
+            clip["final_score"] = 0.0
         return sorted(clips, key=lambda clip: clip["gif_worthiness"], reverse=True)
 
     monkeypatch.setattr(pipeline_ranking, "rank_clips_for_export", fake_ranker)
@@ -320,14 +322,8 @@ def test_direct_report_only_never_applies_recommended_repair_to_ffmpeg(
     )
 
     command = result["_fixture_export_attempts"][0]
-    palette_filter = command["palette_command"][
-        command["palette_command"].index("-vf") + 1
-    ]
-    gif_filter = command["gif_command"][
-        command["gif_command"].index("-lavfi") + 1
-    ]
-    assert "eq=" not in palette_filter
-    assert "eq=" not in gif_filter
+    args = command["command"]
+    assert "eq=" not in args[args.index("-vf") + 1]
     exported = result["gif_exports"][0]
     assert exported["recommended_recipe_id"] == "repair-1"
     assert exported["recommended_recipe"] == {"recipe_id": "repair-1"}

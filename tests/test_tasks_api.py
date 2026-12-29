@@ -29,11 +29,13 @@ def repo():
 
 
 @pytest.fixture
-def client(repo):
+def client(repo, monkeypatch):
     """Return a TestClient whose get_task_repo dependency is overridden."""
     from app.routers.tasks import get_task_repo, router
 
     _repo, _conn = repo
+    # Keep route tests independent of desktop config and Ollama discovery.
+    monkeypatch.setattr("app.routers.tasks.load_config", lambda: {})
 
     app = FastAPI()
     app.include_router(router)
@@ -100,6 +102,83 @@ def test_create_job_nonexistent_directory_returns_400(client, tmp_path):
     assert resp.status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("base_mode", "override", "expected"),
+    [
+        ({}, None, "lighthouse_union"),
+        ({"sampling_mode": "timed"}, None, "timed"),
+        ({"sampling_mode": "lighthouse_union"}, None, "lighthouse_union"),
+        ({"sampling_mode": "lighthouse_union"}, "timed", "timed"),
+        ({"sampling_mode": "timed"}, "lighthouse_union", "lighthouse_union"),
+    ],
+)
+def test_create_job_freezes_sampling_mode(client, tmp_path, monkeypatch, base_mode, override, expected):
+    from app.quality_lab.config_builder import compute_business_config_hash
+    from app.task_engine.worker import TaskWorker
+
+    cl, repo, conn = client
+    base = {"adaptive": {"sample_interval": 8, **base_mode}}
+    monkeypatch.setattr("app.routers.tasks.load_config", lambda: base)
+    body = {"directory": str(tmp_path)}
+    if override is not None:
+        body["config_json"] = {"adaptive": {"sampling_mode": override}}
+
+    resp = cl.post("/api/tasks/jobs", json=body)
+
+    assert resp.status_code == 201
+    job_id = resp.json()["job_id"]
+    row = conn.execute("SELECT config_json FROM task_jobs WHERE job_id=?", (job_id,)).fetchone()
+    persisted = json.loads(row["config_json"])
+    assert persisted["adaptive"] == {
+        "sample_interval": 8, "sampling_mode": expected, "ranking_mode": "base",
+    }
+    assert persisted["config_hash"] == compute_business_config_hash(persisted)
+    assert base == {"adaptive": {"sample_interval": 8, **base_mode}}
+
+    video = repo.add_video(job_id, str(tmp_path / "fixture.mp4"), "fixture-video")
+    stage = repo.ensure_stage(video.video_id, "discover", "fixture-discover")
+    worker_context = TaskWorker(repo, "fixture-worker", {})._build_context(stage)
+    assert extract_config(worker_context.config)["sampling_mode"] == expected
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("sampling_mode", "lighthouse"), ("ranking_mode", "favorite"),
+])
+def test_create_job_rejects_invalid_mode_before_persisting(client, tmp_path, field, value):
+    cl, _, conn = client
+
+    resp = cl.post("/api/tasks/jobs", json={
+        "directory": str(tmp_path),
+        "config_json": {"adaptive": {field: value}},
+    })
+
+    assert resp.status_code == 400
+    assert f"adaptive.{field}" in resp.json()["detail"]["message"]
+    assert conn.execute("SELECT COUNT(*) FROM task_jobs").fetchone()[0] == 0
+
+
+def test_create_job_freezes_favorite_ranking_for_stage_worker(client, tmp_path, monkeypatch):
+    from app.task_engine.worker import TaskWorker
+
+    cl, repo, conn = client
+    base = {"adaptive": {"sampling_mode": "lighthouse_union"}}
+    monkeypatch.setattr("app.routers.tasks.load_config", lambda: base)
+    resp = cl.post("/api/tasks/jobs", json={
+        "directory": str(tmp_path),
+        "config_json": {"adaptive": {"ranking_mode": "favorite_similarity"}},
+    })
+    assert resp.status_code == 201
+    job_id = resp.json()["job_id"]
+    row = conn.execute("SELECT config_json FROM task_jobs WHERE job_id=?", (job_id,)).fetchone()
+    assert json.loads(row["config_json"])["adaptive"] == {
+        "sampling_mode": "lighthouse_union", "ranking_mode": "favorite_similarity",
+    }
+    video = repo.add_video(job_id, str(tmp_path / "fixture.mp4"), "fixture-video")
+    stage = repo.ensure_stage(video.video_id, "discover", "fixture-discover")
+    worker_context = TaskWorker(repo, "fixture-worker", {})._build_context(stage)
+    assert extract_config(worker_context.config)["ranking_mode"] == "favorite_similarity"
+
+
 def test_create_job_recomputes_config_hash_not_trusting_request(
     client, tmp_path, monkeypatch,
 ):
@@ -143,7 +222,10 @@ def test_create_job_recomputes_config_hash_not_trusting_request(
     # config_hash itself).
     from app.task_engine.fingerprints import canonical_hash
     expected_business = {
-        "adaptive": {"sample_interval": 4, "max_output": 60},
+        "adaptive": {
+            "sample_interval": 4, "max_output": 60,
+            "sampling_mode": "lighthouse_union", "ranking_mode": "base",
+        },
         "models": {},
         "video_paths": [],
         "action_config_hash": extract_config(
@@ -238,6 +320,24 @@ def test_duplicate_active_directory_returns_409(client, tmp_path):
     detail = resp2.json()["detail"]
     assert detail["detail"] == "active job exists for directory"
     assert detail["existing_job_id"] == job_id_1
+    assert detail["existing_job_status"] == "pending"
+
+
+def test_attention_conflict_reports_the_status_that_reserved_the_scope(client, tmp_path):
+    from app.ui.tabs.control import _create_error_message
+
+    cl, _, conn = client
+    payload = {"directory": str(tmp_path)}
+    job_id = cl.post("/api/tasks/jobs", json=payload).json()["job_id"]
+    conn.execute("UPDATE task_jobs SET status='needs_attention' WHERE job_id=?", (job_id,))
+    conn.commit()
+    response = cl.post("/api/tasks/jobs", json=payload)
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert (detail["existing_job_id"], detail["existing_job_status"]) == (job_id, "needs_attention")
+    message = _create_error_message({"error": detail["detail"], "detail": detail})
+    assert f"Job {job_id} needs attention" in message
+    assert "Retry Selected" in message and "Cancel Selected" in message
 
 
 def test_completed_job_does_not_block_new_job_same_directory(client, tmp_path):
@@ -486,6 +586,9 @@ def test_events_default_limit_and_after_id(client, tmp_path):
     assert resp.status_code == 200
     data = resp.json()
     assert len(data) == 200  # default limit
+    latest = cl.get("/api/tasks/events", params={"latest": True, "limit": 50})
+    assert latest.status_code == 200
+    assert [event["event_id"] for event in latest.json()] == list(range(201, 251))
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -65,8 +66,6 @@ def _child_output_excerpt(exc: subprocess.CalledProcessError) -> str:
     text = _decode_child_output(getattr(exc, "stderr", None)).strip()
     if not text:
         text = _decode_child_output(getattr(exc, "stdout", None)).strip()
-    if not text:
-        return ""
     if len(text) <= _MAX_CHILD_OUTPUT_CHARS:
         return text
     return f"[child output truncated] {text[-_MAX_CHILD_OUTPUT_CHARS:]}"
@@ -125,21 +124,14 @@ def classify_error(exc: Exception, stage_name: StageName) -> StageError:
         # Attention: the media file itself is missing or invalid.
         if any(kw in msg for kw in ("no such file", "invalid data", "not a valid")):
             return StageError("invalid_media", str(exc), transient=False)
-        # Transient: disk-full or temporary I/O glitch.
-        if any(
-            kw in msg for kw in ("no space", "disk full", "i/o error", "temporarily")
-        ):
-            return StageError("io_error", str(exc), transient=True)
-        # Default OSError → transient (could be a mount issue, share
-        # temporarily unavailable, etc.).
+        # Other I/O errors, including full disks and unavailable shares, can be retried.
         return StageError("io_error", str(exc), transient=True)
 
     # ------------------------------------------------------------------
     # ModelNotFoundError — attention
     # Check by class name so we don't force an import of the VLM module.
     # ------------------------------------------------------------------
-    exc_class_name = type(exc).__name__
-    if exc_class_name == "ModelNotFoundError" or "ModelNotFound" in exc_class_name:
+    if "ModelNotFound" in type(exc).__name__:
         return StageError("model_not_found", str(exc), transient=False)
 
     # ------------------------------------------------------------------
@@ -253,7 +245,7 @@ class TaskWorker:
             # command semantics stay centralized in ``advance_job``.
             if self._consume_pending_commands() > 0:
                 return True
-            return False
+            return self._resume_interrupted_jobs()
 
         # 2-8 as before...
         return self._run_stage(stage, now)
@@ -346,8 +338,11 @@ class TaskWorker:
                 """UPDATE task_stages
                    SET status='cancelled', lease_owner=NULL,
                        lease_expires_at=NULL, updated_at=?
-                   WHERE stage_id=?""",
-                (now_iso, stage.stage_id),
+                   WHERE stage_id=? AND lease_owner=? AND status IN ('leased','running')
+                     AND result_generation=?
+                     AND EXISTS (SELECT 1 FROM task_commands
+                                 WHERE job_id=? AND kind='cancel' AND status='pending')""",
+                (now_iso, stage.stage_id, self._worker_id, stage.result_generation or 0, job_id),
             )
             self._repo.conn.commit()
             return True
@@ -385,7 +380,7 @@ class TaskWorker:
 
         # Load the immutable job config snapshot (never mutated).
         job_row = self._repo.conn.execute(
-            "SELECT config_json FROM task_jobs WHERE job_id=?",
+            "SELECT config_json, directory FROM task_jobs WHERE job_id=?",
             (job_id,),
         ).fetchone()
         if job_row is None:
@@ -393,8 +388,10 @@ class TaskWorker:
         config = json.loads(job_row["config_json"])
         # Phase 3: Normalize config format (handles both historical
         # config_snapshot wrapper and new top-level format).
-        from app.quality_lab.config_builder import normalize_task_config
+        from app.task_engine.business_config import normalize_task_config
         config = normalize_task_config(config)
+        # Runtime layout metadata; keep the persisted config/hash immutable.
+        config["_export_source_root"] = job_row["directory"]
 
         base = Path(config.get("task_work_dir", "data/task_work"))
         # v5: materialize work directories are generation-scoped so an
@@ -472,11 +469,11 @@ class TaskWorker:
         try:
             with open(result_file, "r") as f:
                 data = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
             return False
 
         # Validate schema_version, stage_id, stage_name.
-        if data.get("schema_version") != 1:
+        if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
             return False
         if data.get("stage_id") != stage.stage_id:
             return False
@@ -499,9 +496,20 @@ class TaskWorker:
         from app.task_engine.fingerprints import sha256_file as _sha
 
         artifacts: list[ArtifactRef] = []
-        for a in data.get("artifacts", []):
+        if not isinstance(data.get("artifacts"), list):
+            return False
+        for a in data["artifacts"]:
+            if not isinstance(a, dict) or not isinstance(a.get("path"), str) or not a["path"]:
+                return False
+            # Legacy envelopes leave owner fields blank. An explicitly
+            # different owner must never be relabeled as the current job.
+            if any(a.get(key) not in (None, "", expected) for key, expected in (
+                ("job_id", context.job_id), ("video_id", context.video_id),
+                ("stage_name", stage.stage_name), ("stage_id", stage.stage_id),
+            )):
+                return False
             path = Path(a["path"])
-            if not path.exists():
+            if not path.is_file():
                 return False
             try:
                 actual_sha256 = _sha(path)
@@ -515,7 +523,7 @@ class TaskWorker:
 
             from app.task_engine.artifacts import make_artifact_id
 
-            stage_id = a.get("stage_id", stage.stage_id)
+            stage_id = a.get("stage_id") or stage.stage_id
             kind = a.get("artifact_kind") or f"{stage.stage_name}_manifest"
             artifact_id = a.get("artifact_id") or make_artifact_id(
                 stage_id=stage_id,
@@ -556,7 +564,7 @@ class TaskWorker:
         try:
             self._commit_stage_result(
                 stage, data["output_key"], tuple(artifacts),
-                outcome, attention_message, context,
+                outcome, attention_message, context, recovering=True,
             )
         except (StaleResultError, LeaseOwnershipError):
             # A stale-generation result or a lost lease must END this old
@@ -666,6 +674,8 @@ class TaskWorker:
         outcome: str,
         attention_message: str | None,
         context: StageContext,
+        *,
+        recovering: bool = False,
     ) -> None:
         """Commit a stage result in a single atomic transaction (P0-1).
 
@@ -688,7 +698,7 @@ class TaskWorker:
             from app.task_engine.result_snapshots import prepare_result_snapshot
 
             snapshot = prepare_result_snapshot(
-                stage, artifacts, outcome, context=context
+                stage, artifacts, outcome, context=context, recovering=recovering
             )
         self._repo.complete_stage_with_artifacts(
             stage.stage_id, self._worker_id, output_key, artifacts,
@@ -696,6 +706,16 @@ class TaskWorker:
             expected_generation=stage.result_generation or 0,
             result_snapshot=snapshot,
         )
+        if snapshot is not None and not needs_attn:
+            from app.task_engine.published_clip_cleanup import retire_published_gifs
+            try:
+                retire_published_gifs(context, snapshot)
+            except Exception:
+                # The publication already committed. A cleanup failure must
+                # never put a successful stage through retry/fail handling.
+                logging.getLogger(__name__).exception(
+                    "Could not retire GIF work files for video %s", context.video_id
+                )
 
     def _insert_artifacts(
         self, result: StageResult, context: StageContext
@@ -826,6 +846,39 @@ class TaskWorker:
             handled += 1
         return handled
 
+    def _resume_interrupted_jobs(self) -> bool:
+        """Retry advancement if a worker stopped between commit and advance.
+
+        A stage-class worker can be idle while another worker is still
+        busy. Only resume jobs with no active or deferred stages.
+        """
+        from app.task_engine.orchestrator import advance_job
+
+        rows = self._repo.conn.execute(
+            """SELECT j.job_id FROM task_jobs j
+               WHERE j.status='running' AND j.initialization_state != 'uninitialized'
+                 AND EXISTS (SELECT 1 FROM task_videos v JOIN task_stages s USING(video_id)
+                             WHERE v.job_id=j.job_id)
+                 AND NOT EXISTS (SELECT 1 FROM task_videos v
+                                 WHERE v.job_id=j.job_id AND v.status='retry_wait')
+                 AND NOT EXISTS (SELECT 1 FROM task_videos v JOIN task_stages s USING(video_id)
+                                 WHERE v.job_id=j.job_id
+                                   AND s.status IN ('pending','leased','running','retry_wait'))
+                 AND NOT EXISTS (SELECT 1 FROM task_commands c WHERE c.job_id=j.job_id
+                                 AND c.status='pending' AND c.kind IN ('cancel','retry'))"""
+        ).fetchall()
+        progressed = False
+        for row in rows:
+            try:
+                advance_job(self._repo, row["job_id"])
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Could not advance interrupted job %s", row["job_id"]
+                )
+                continue
+            progressed = True
+        return progressed
+
     def _run_stage(self, stage: StageRecord, now: datetime) -> bool:
         """Execute one stage: cancel check → adapter lookup → run → persist."""
         # 2. Check for a pending cancellation command for this job.
@@ -870,6 +923,10 @@ class TaskWorker:
                 # running the adapter against the outdated context could
                 # re-publish files for an invalidated generation.
                 self._assert_claim_current(stage)
+                # The original cancellation check preceded file validation.
+                # A failed recovery must not republish after a new cancel.
+                if stage.stage_name == "materialize" and self._check_cancelled(stage, now):
+                    return True
 
                 # Start a background heartbeat thread that uses its own SQLite
                 # connection to the SAME database file as the worker.
@@ -992,7 +1049,7 @@ class TaskWorker:
         """Post-stage actions after a stage completes.
 
         Currently a no-op: fan-out from rank_dedup to gif_clip stages is
-        handled by the orchestrator's ``_ensure_gif_clip_stages``, which
+        handled by the repository's ``ensure_clip_fanout``, which
         is called from ``advance_job`` after each stage completes.
         """
         pass

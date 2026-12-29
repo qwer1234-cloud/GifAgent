@@ -17,7 +17,6 @@ from collections import Counter
 from typing import Any
 
 from app.task_engine.execution_models import (
-    ERROR_DATABASE_BUSY,
     ERROR_INTERNAL_ERROR,
     ERROR_RESULT_INTEGRITY_ERROR,
     ERROR_RESULT_TOO_LARGE,
@@ -42,13 +41,6 @@ from app.task_engine.result_snapshots import (
 MAX_JOB_SNAPSHOT_BYTES = 64 * 1024 * 1024
 
 _MATERIALIZE_USABLE_STATUSES = ("succeeded", "needs_attention")
-_MATERIALIZE_HIDDEN_STATUSES = (
-    "pending",
-    "leased",
-    "running",
-    "retry_wait",
-    "cancelled",
-)
 
 
 def _load_snapshot_blobs(
@@ -60,11 +52,12 @@ def _load_snapshot_blobs(
     per-file and the cumulative limits; tests observe this seam to assert
     rejected blobs are never loaded into memory.
     """
-    return conn.execute(
+    row: sqlite3.Row | None = conn.execute(
         "SELECT result_bytes, manifest_bytes FROM task_result_snapshots "
         "WHERE stage_id=? AND generation=?",
         (stage_id, generation),
     ).fetchone()
+    return row
 
 
 class JobResultReader:
@@ -80,7 +73,7 @@ class JobResultReader:
 
         # One consistent read view: a deferred transaction snapshots the
         # reads; it is closed before any media stat happens.
-        if hasattr(conn, "in_transaction") and conn.in_transaction:
+        if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN")
         try:
@@ -104,20 +97,18 @@ class JobResultReader:
             for video in videos:
                 video_snapshot = _read_video_snapshot(
                     conn,
-                    job_id,
                     video["video_id"],
                     strict=is_strict,
                     issues=issues,
-                    running_total=[total_bytes],
+                    running_total=total_bytes,
                 )
-                total_bytes = running_total_value(video_snapshot, total_bytes)
                 if video_snapshot is not None:
+                    total_bytes += video_snapshot.bytes_read
                     snapshots[video["video_id"]] = video_snapshot
         finally:
             conn.execute("ROLLBACK")
 
         # Transaction closed — now stat the media files.
-        items: list[ResultItem] = []
         entries: list[tuple[str, float, str, dict[str, Any], str, bool]] = []
         for video_id, video_snapshot in snapshots.items():
             for entry in video_snapshot.entries:
@@ -130,8 +121,8 @@ class JobResultReader:
                 entries.append(
                     (
                         video_id,
-                        float(entry.get("start_ts") or 0.0),
-                        str(entry.get("clip_id") or ""),
+                        float(entry["start_ts"] or 0.0),
+                        entry["clip_id"],
                         entry,
                         video_snapshot.integrity,
                         file_available,
@@ -144,19 +135,19 @@ class JobResultReader:
         next_offset = offset + limit if offset + limit < total else None
         items = [
             ResultItem(
-                video_id=e[0],
-                clip_id=e[3].get("clip_id") or "",
+                video_id=video_id,
+                clip_id=clip_id,
                 candidate_id=None,
-                analysis_record_id=e[3].get("analysis_record_id"),
-                start_ts=float(e[3].get("start_ts") or 0.0),
-                end_ts=float(e[3].get("end_ts") or 0.0),
-                file_path=str(e[3].get("formal_path") or ""),
-                sha256=str(e[3].get("sha256") or ""),
-                size_bytes=e[3].get("size_bytes"),
-                file_available=e[5],
-                integrity=e[4],
+                analysis_record_id=entry.get("analysis_record_id"),
+                start_ts=start_ts,
+                end_ts=float(entry["end_ts"] or 0.0),
+                file_path=str(entry.get("formal_path") or ""),
+                sha256=entry["sha256"],
+                size_bytes=entry.get("size_bytes"),
+                file_available=file_available,
+                integrity=integrity,
             )
-            for e in page
+            for video_id, start_ts, clip_id, entry, integrity, file_available in page
         ]
 
         results_complete = (
@@ -213,20 +204,13 @@ class _VideoSnapshot:
         self.bytes_read = bytes_read
 
 
-def running_total_value(snapshot: _VideoSnapshot | None, current: int) -> int:
-    if snapshot is None:
-        return current
-    return current + snapshot.bytes_read
-
-
 def _read_video_snapshot(
     conn: sqlite3.Connection,
-    job_id: str,
     video_id: str,
     *,
     strict: bool,
     issues: list[dict[str, Any]],
-    running_total: list[int],
+    running_total: int,
 ) -> _VideoSnapshot | None:
     stage_rows = conn.execute(
         "SELECT stage_id, status, result_generation FROM task_stages "
@@ -251,9 +235,7 @@ def _read_video_snapshot(
             return None
     stage_row = max(stage_rows, key=lambda r: int(r["result_generation"] or 0))
     status = stage_row["status"]
-    if status in _MATERIALIZE_HIDDEN_STATUSES:
-        # Retry-in-progress or invalidated: old results stay hidden.
-        return None
+    # Retry-in-progress, invalidated and unknown statuses keep old results hidden.
     if status not in _MATERIALIZE_USABLE_STATUSES:
         return None
 
@@ -280,7 +262,7 @@ def _read_video_snapshot(
             )
             return None
         return _read_legacy_artifact_fallback(
-            conn, job_id, video_id, stage_row, issues, running_total
+            conn, video_id, stage_row, issues, running_total
         )
 
     result_size = int(row["result_size"] or 0)
@@ -305,7 +287,7 @@ def _read_video_snapshot(
             )
             return None
     # Cumulative per-job limit, also strictly before any blob is loaded.
-    if running_total[0] + combined > MAX_JOB_SNAPSHOT_BYTES:
+    if running_total + combined > MAX_JOB_SNAPSHOT_BYTES:
         issues.append(
             {
                 "code": ERROR_RESULT_TOO_LARGE,
@@ -400,27 +382,23 @@ def _read_video_snapshot(
             }
         )
         return None
-    running_total[0] += combined
-    entries = list(doc.get("succeeded") or [])
-    integrity = "verified"
     return _VideoSnapshot(
         video_id=video_id,
         stage_id=stage_row["stage_id"],
         generation=generation,
         status=status,
-        entries=entries,
-        integrity=integrity,
+        entries=doc["succeeded"],
+        integrity="verified",
         bytes_read=combined,
     )
 
 
 def _read_legacy_artifact_fallback(
     conn: sqlite3.Connection,
-    job_id: str,
     video_id: str,
     stage_row: sqlite3.Row,
     issues: list[dict[str, Any]],
-    running_total: list[int] | None = None,
+    running_total: int,
 ) -> _VideoSnapshot | None:
     """Legacy jobs only: read the registered result artifact file.
 
@@ -450,9 +428,7 @@ def _read_legacy_artifact_fallback(
         file_size = os.stat(art["path"]).st_size
     except OSError:
         file_size = 0
-    if running_total is not None and running_total[0] + file_size > (
-        MAX_JOB_SNAPSHOT_BYTES
-    ):
+    if running_total + file_size > MAX_JOB_SNAPSHOT_BYTES:
         issues.append(
             {
                 "code": ERROR_RESULT_TOO_LARGE,
@@ -484,7 +460,7 @@ def _read_legacy_artifact_fallback(
         return None
     try:
         doc = json.loads(blob.decode("utf-8"))
-        format_version = validate_materialize_result_document(doc)
+        validate_materialize_result_document(doc)
     except (UnicodeDecodeError, json.JSONDecodeError, ExecutionError):
         issues.append(
             {
@@ -499,7 +475,7 @@ def _read_legacy_artifact_fallback(
         stage_id=stage_row["stage_id"],
         generation=int(stage_row["result_generation"] or 0),
         status=stage_row["status"],
-        entries=list(doc.get("succeeded") or []),
+        entries=doc["succeeded"],
         integrity="legacy_unverified",
         bytes_read=len(blob),
     )
@@ -576,7 +552,7 @@ def _snapshot_digest(snapshot: _VideoSnapshot) -> str:
         "stage_id": snapshot.stage_id,
         "generation": snapshot.generation,
         "clips": [
-            [entry.get("clip_id"), entry.get("sha256"), entry.get("size_bytes")]
+            [entry["clip_id"], entry["sha256"], entry.get("size_bytes")]
             for entry in snapshot.entries
         ],
     }
@@ -661,7 +637,7 @@ def build_status_view(
         for row in page_rows
     )
 
-    succeeded_count = status_counts.get("succeeded", 0)
+    succeeded_count = status_counts["succeeded"]
     return JobStatusView(
         job_id=job_id,
         job_status=job["status"],
@@ -696,7 +672,3 @@ def _stage_error_text(raw_error: str | None) -> str | None:
 
     message = str(payload.get("message") or "")
     return sanitize_error_message(message) if message else None
-
-
-def _unused(*args: object) -> None:  # pragma: no cover - placeholder guard
-    """Keeps linters quiet about intentionally unused imports."""

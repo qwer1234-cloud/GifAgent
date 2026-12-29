@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import subprocess
 
-from app.pipeline.stage_io import _make_artifact, _save_manifest
+from app.pipeline.stage_manifests import _make_artifact, _save_manifest
 
 
 def _stage_discover(video_path: str, work_dir: str, cfg: dict) -> dict:

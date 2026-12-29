@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, replace
 import math
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 from app.services.action_boundary import (
     ActionBoundaryCandidate,
@@ -35,7 +35,14 @@ from app.services.transition_guard import (
 )
 
 
-FrameScorer = Callable[[float, str], dict[str, Any] | None]
+@dataclass(frozen=True)
+class ActionRescoreFailure:
+    """A technical failure. A plain None from a scorer is an intentional rejection."""
+
+    reason: Literal["extract_failed", "service_failed", "invalid_score"]
+
+
+FrameScorer = Callable[[float, str], dict[str, Any] | ActionRescoreFailure | None]
 SequenceGenerator = Callable[[bytes, str], str]
 
 
@@ -363,26 +370,44 @@ def _rescore_children(
     candidates: list[dict[str, Any]],
     frame_scorer: FrameScorer,
     enabled: bool,
+    metrics: dict[str, Any],
 ) -> list[dict[str, Any]]:
+    counts = dict.fromkeys((
+        "attempted", "succeeded", "disabled", "rejected",
+        "extract_failed", "service_failed", "invalid_score",
+    ), 0)
     retained: list[dict[str, Any]] = []
     for index, candidate in enumerate(candidates):
         if not candidate.get("needs_rescore"):
             retained.append(candidate)
             continue
         if not enabled:
+            counts["disabled"] += 1
             continue
         midpoint = (
             float(candidate["start_ts"]) + float(candidate["end_ts"])
         ) / 2.0
+        counts["attempted"] += 1
         try:
             payload = frame_scorer(midpoint, f"action_{index:02d}_{midpoint:.3f}")
         except Exception:
+            counts["service_failed"] += 1
             continue
-        if not isinstance(payload, dict):
+        if isinstance(payload, ActionRescoreFailure):
+            counts[payload.reason] += 1
             continue
-        worthiness = _finite(payload.get("gif_worthiness"), math.nan)
-        if not math.isfinite(worthiness):
+        if payload is None:
+            counts["rejected"] += 1
             continue
+        # The frame scorer has already normalized the model's raw percentage
+        # and applied calibration. Reject malformed values without rescaling.
+        value = payload.get("gif_worthiness") if isinstance(payload, dict) else None
+        if (isinstance(value, bool) or not isinstance(value, (float, int))
+                or not 0.0 <= value <= 1.0):
+            counts["invalid_score"] += 1
+            continue
+        worthiness = float(value)
+        counts["succeeded"] += 1
         normalized = {
             **payload,
             "timestamp": midpoint,
@@ -398,6 +423,8 @@ def _rescore_children(
             "needs_rescore": False,
         }
         retained.append(candidate)
+    if counts["attempted"] or counts["disabled"]:
+        metrics["rescore"] = counts
     return retained
 
 
@@ -422,6 +449,7 @@ def _transition_only_candidates(
     min_duration_s: float,
     frame_scorer: FrameScorer,
     rescore_enabled: bool,
+    metrics: dict[str, Any],
 ) -> list[dict[str, Any]]:
     candidates = build_guarded_clips(
         dict(clip),
@@ -431,7 +459,7 @@ def _transition_only_candidates(
     )
     for candidate in candidates:
         candidate["guarded_export_window"] = True
-    return _rescore_children(candidates, frame_scorer, rescore_enabled)
+    return _rescore_children(candidates, frame_scorer, rescore_enabled, metrics)
 
 
 def materialize_action_candidates(
@@ -520,6 +548,7 @@ def materialize_action_candidates(
                 legacy_min_duration_s,
                 frame_scorer,
                 rescore_enabled,
+                action_metrics,
             )
         else:
             reason = f"temporal_media_error:{type(media_error).__name__}"
@@ -562,7 +591,7 @@ def materialize_action_candidates(
                 )
                 fallback_reasons[reason] += 1
             candidates = _rescore_children(
-                candidates, frame_scorer, rescore_enabled
+                candidates, frame_scorer, rescore_enabled, action_metrics
             )
             candidates = _index_action_children(candidates)
             action_metrics["fallback_reasons"] = dict(fallback_reasons)
@@ -592,6 +621,7 @@ def materialize_action_candidates(
             legacy_min_duration_s,
             frame_scorer,
             rescore_enabled,
+            action_metrics,
         )
         action_metrics["output"] = len(candidates)
         action_metrics["total_ms"] = max(
@@ -773,7 +803,7 @@ def materialize_action_candidates(
             child["action_boundary_mode"] = public_mode
         candidates.extend(built)
 
-    candidates = _rescore_children(candidates, frame_scorer, rescore_enabled)
+    candidates = _rescore_children(candidates, frame_scorer, rescore_enabled, action_metrics)
     candidates = _index_action_children(candidates)
     action_metrics["output"] = len(candidates)
     action_metrics["fallback_reasons"] = dict(fallback_reasons)

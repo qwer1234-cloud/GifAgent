@@ -120,6 +120,8 @@ adaptive:
   # Adult sex-clip selector (2026-08-15): denser peaks, shorter action
   # windows, export every unique qualified clip up to 100.
   # Baseline values preserved in data/backups/before_adult_opt_* .
+  sampling_mode: lighthouse_union  # timed | lighthouse_union
+  ranking_mode: base  # base | favorite_similarity
   sample_interval: 7
   merge_gap: 15
   # Q8 VL adult scores sit in 0.50-0.60 (IQ2_M was a flat 0.70).

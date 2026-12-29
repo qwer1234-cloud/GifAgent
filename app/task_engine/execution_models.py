@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.task_engine.models import CreateJob
+from app.task_engine.models import CreateJob, JobStatus
 
 # ---------------------------------------------------------------------------
 # Stable business error codes (design §6.4).
@@ -146,6 +146,18 @@ class SubmissionContext:
     scope_revision: int | None = None
 
 
+@dataclass(frozen=True)
+class JobReference:
+    """Current, model-safe identity and state of one authorized submission."""
+
+    job_id: str
+    operation_id: str
+    scope_id: str
+    scope_revision: int
+    job_status: str
+    updated_at: str
+
+
 # ---------------------------------------------------------------------------
 # Requests and results.
 # ---------------------------------------------------------------------------
@@ -216,7 +228,7 @@ class PreparedSubmission:
 class SubmissionResult:
     job_id: str
     operation_id: str | None
-    job_status: str
+    job_status: JobStatus
     reused: bool
     selected_video_count: int
     config_hash: str
