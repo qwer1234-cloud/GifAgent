@@ -1,0 +1,637 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GifAgent 学习地图 · 从一个像素到一张动图</title>
+<style>
+:root{color-scheme:light dark;--paper:#f8f8f4;--bg:#fff;--ink:#172f34;--sub:#53676c;--muted:#607579;--line:#d8e2df;--accent:#056d65;--wash:#e4f3ed;--thin:#eef3f0;--hot:#a9511c;--mark:#ea792d;--soft:#fff2df;--mono:Consolas,ui-monospace,monospace}
+@media(prefers-color-scheme:dark){:root{--paper:#111e21;--bg:#16282c;--ink:#e6f0ef;--sub:#bccfcc;--muted:#a1b6b5;--line:#32494b;--accent:#84dcc4;--wash:#21403d;--thin:#1e3336;--hot:#ffba77;--mark:#f79442;--soft:#3e3025}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.8 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;overflow-wrap:anywhere}
+button,select,input{font:inherit;color:inherit;accent-color:var(--accent)} a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline} button,summary,select,input[type=range]{cursor:pointer}
+a:focus-visible,button:focus-visible,summary:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--mark);outline-offset:2px}
+h1,h2,h3,p,ul,blockquote{margin:0}h1,h2,h3{line-height:1.35;letter-spacing:.01em}
+.wrap{width:min(1150px,94%);margin:auto}
+header{border-bottom:1px solid var(--line)}
+header .wrap,.brand,.tools,.meta,footer,.row,.edge,.ctl{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+header .wrap,.meta,footer,.edge,.ctl{justify-content:space-between}
+header .wrap{padding:17px 0}.brand{gap:10px}.brand svg{color:var(--accent)}.brand b{font:700 19px/1.5 "Segoe UI",sans-serif}
+h1{font-size:16px;font-weight:500;border-left:1px solid var(--line);padding-left:13px;margin-left:4px}
+.tools{gap:18px;font-size:13px}.tools a,.tools button{color:var(--sub);background:none;border:0;padding:3px}.tools button:hover{color:var(--accent)}
+main{display:grid;grid-template-columns:244px minmax(0,1fr);gap:clamp(24px,4.4vw,68px);padding:26px 0 36px}
+nav{align-self:start;position:sticky;top:18px;padding:0 0 8px}
+.tree{border-left:2px solid var(--line);margin:15px 0 0 13px}
+.tree section{padding-bottom:13px;position:relative}
+.tree section:last-child{padding-bottom:0}
+.tree section:last-child:before{content:"";position:absolute;left:-2px;top:13px;bottom:0;border-left:2px solid var(--paper)}
+nav h3{font-size:15px;display:flex;gap:11px;align-items:center;margin-left:-15px;position:relative}
+nav i{font:600 13px/26px var(--mono);width:28px;border:1px solid var(--line);border-radius:50%;color:var(--sub);text-align:center;background:var(--bg)}
+nav section.active i{background:var(--accent);color:var(--bg);border-color:var(--accent)}
+nav section.active h3{color:var(--accent)}
+nav h3 small{font-weight:400;color:var(--muted)}
+.tree section>div{margin:3px 0 0 32px;position:relative}
+.leaf{display:flex;align-items:center;position:relative;gap:11px;color:var(--sub);font-size:14px;padding:3px 11px;line-height:24px;border-radius:7px}
+.leaf:before{content:"";position:absolute;width:14px;height:calc(50% + 1px);left:-15px;top:-1px;border:solid var(--line);border-width:0 0 1.5px 1.5px;border-radius:0 0 0 7px}
+.leaf:not(:last-child):after{content:"";position:absolute;height:50%;top:50%;left:-15px;border-left:1.5px solid var(--line)}
+.leaf span,.number{font:13px var(--mono);color:var(--muted);font-variant-numeric:tabular-nums}
+.leaf:hover{background:var(--thin);text-decoration:none}
+.leaf[aria-current]{background:var(--wash);color:var(--accent);font-weight:700}
+.leaf[aria-current] span{color:var(--accent);font-weight:700}
+.leaf[aria-current]:before{border-color:var(--accent)}
+.cap{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:14px;padding:0 2px}
+.mobile-nav{display:none}
+.book{min-width:0}
+article,.recap{background:var(--bg);border:1px solid var(--line);border-radius:18px;padding:clamp(18px,3vw,38px);margin-bottom:14px}
+html.ready article:not(.chosen),html.ready .recap:not(.chosen){display:none}
+.meta{font-size:13px;color:var(--muted);gap:4px 12px}.meta span:first-child{color:var(--accent);font-weight:600}
+h2{font-size:clamp(25px,2.3vw,32px);margin:9px 0 11px}
+article>p:first-of-type{color:var(--sub);line-height:1.85}
+strong{color:var(--ink)}article li>strong{color:var(--accent)}
+code{font:0.92em var(--mono);background:var(--thin);padding:.05em .26em;border-radius:4px}
+ul{list-style:none;padding:0}li{position:relative;padding-left:18px;margin:10px 0}
+li:before{content:"";position:absolute;left:1px;top:.72em;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+blockquote{font-size:15px;line-height:1.8;display:flex;align-items:baseline;gap:15px;background:var(--soft);border-radius:10px;margin:21px 0 17px;padding:13px 17px}
+blockquote small{flex:none;color:var(--hot);font-weight:700}
+blockquote code{background:transparent;padding:0}
+details{border-top:1px solid var(--line);font-size:15px}
+summary{font-weight:600;padding:12px 0;color:var(--accent)}
+summary::marker{font-size:12px}
+details p{padding:1px 0 16px 16px;color:var(--sub)}
+.refs summary{color:var(--sub);font-size:14px;padding-bottom:0;font-weight:500}
+.refs a{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 10px;padding-top:9px;font-size:14px}
+.refs code{font-size:12px;background:none;color:var(--sub);max-width:100%;padding:0}
+footer a{border:1px solid var(--line);padding:8px 15px;border-radius:9px;font-size:14px;background:var(--bg);font-weight:500}
+footer a:last-child{background:var(--accent);color:var(--bg);border-color:var(--accent)}
+footer a:last-child{margin-left:auto}
+footer a:hover{text-decoration:none;box-shadow:0 0 0 2px var(--line)}
+footer a[hidden]{display:none}
+.note{font-size:13px;color:var(--muted);margin:22px 0 0;line-height:1.7}
+.recap p{margin-top:14px}
+table{width:100%;border-collapse:collapse;font-size:14px;margin-top:22px}td,th{padding:8px 6px;border-top:1px solid var(--line);text-align:left}
+.diagram{margin:18px 0 20px;border-radius:12px;background:var(--thin);padding:17px 21px;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
+.diagram:empty{display:none}
+.diagram b,.diagram output{color:var(--accent);font-weight:650}
+.diagram .hot{color:var(--hot)}
+.diagram svg{display:block;margin:auto;max-width:100%;height:auto}
+.diagram .visual{display:flex;align-items:center;gap:14px;justify-content:space-evenly;flex-wrap:wrap}
+.visual>div{flex:1;min-width:144px}
+.visual svg{width:38%;max-width:230px}
+.ctl{gap:4px 10px;line-height:1.65}.ctl label{display:block;white-space:nowrap}
+.ctl input{min-width:64px;flex:1;width:100%;margin:7px 0}
+.calc{display:grid;grid-template-columns:1fr 1fr;gap:9px 22px}
+.calc>.ctl{display:grid;grid-template-columns:auto auto;align-items:center;gap:0}
+.calc input{grid-column:1/-1}.calc output{text-align:right}
+.edge{gap:5px 10px;margin-top:9px}
+.strip{display:flex;gap:5px}.strip span{flex:1;min-width:0;font:12px/1.6 var(--mono);text-align:center}
+.strip svg{border-radius:4px;margin-bottom:5px;background:var(--bg);width:100%}
+.flow{display:flex;align-items:center;justify-content:space-around;gap:3px;text-align:center}
+.flow>div{flex:1}.flow small{display:block;color:var(--sub);font-size:13px}.flow>i{font:17px var(--mono);color:var(--muted)}
+.track{height:20px;position:relative;margin:6px 5px 0;flex:1;min-width:90px}
+.track:before{content:"";position:absolute;inset:50% 0 auto;height:2px;background:var(--line)}
+.track em{display:block;position:absolute;width:9px;height:9px;top:6px;transform:translateX(-50%);border-radius:50%;background:var(--accent)}
+.track em.extra{background:var(--mark);width:10px;height:10px;top:5px;border-radius:2px;transform:translateX(-50%) rotate(45deg)}
+#diag5 .band:nth-child(3) .extra{top:-4px}
+#timed .track em{width:clamp(2px,1.7%,8px);transform:translateX(-50%);border-radius:3px}
+@media(max-width:640px){#diag5 .track em{width:6px;height:6px;top:8px}#diag5 .track em.extra{top:7px}#diag5 .band:nth-child(3) .extra{top:0}}
+@media(prefers-color-scheme:dark){#sprite svg rect[fill="var(--soft)"]{fill:var(--ink)}#sprite svg rect[fill="var(--hot)"]{fill:#ba5a25}}
+.band{display:flex;align-items:center;gap:14px;margin:3px auto}
+.band>small{width:4em;flex:none;font-size:13px}.band>span{min-width:3.2em;text-align:right;font-size:13px}
+.track .bar{position:absolute;height:14px;top:3px;background:var(--accent);border-radius:3px}
+.track .bar.dif{background:var(--mark)}
+.pieces{display:flex;gap:3px;margin:8px 0}
+.pieces>i{height:20px;flex:1;background:var(--line);border-radius:2px}
+.pieces>.found{background:var(--accent)}.pieces>.miss{background:var(--mark)}
+@media(min-width:821px) and (max-height:809px){nav{top:8px}.tree{margin-top:9px}.tree section{padding-bottom:6px}.leaf{line-height:22px;padding:2px 10px}}
+@media(min-width:821px) and (max-height:670px){nav{position:static}}
+@media(max-width:820px){
+ .wrap{width:min(100% - 28px,730px)}main{display:block;padding:12px 0 23px}
+ header .wrap{padding:12px 0;gap:4px 15px}header .tools{gap:13px}h1{font-size:14px}
+ nav{position:static}.cap,.tree{display:none}.mobile-nav{display:flex;gap:12px;align-items:center}
+ .mobile-nav select{flex:1;min-width:0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+ .mobile-nav button{background:transparent;border:0;color:var(--accent);font-size:14px;padding:8px 3px}
+ nav.open .tree{display:block;columns:2;column-gap:30px;border:0;margin-left:14px}
+ .tree section{break-inside:avoid}.leaf{min-height:44px}.book{margin-top:6px}
+}
+@media(max-width:540px){body{font-size:15px}.wrap{width:calc(100% - 22px)}header .tools{display:none}.brand{gap:7px}h1{margin-left:1px;padding-left:8px;font-size:13px}
+ article,.recap{padding:17px 15px}.meta{font-size:12px}blockquote{display:block;padding:12px 14px}blockquote small{display:none}
+ .diagram{padding:13px;margin:15px 0}.visual svg{width:56%}.diagram .visual{gap:8px}
+ .flow{font-size:13px;gap:6px}.flow small{font-size:12px}.flow>i{font-size:14px}.calc{column-gap:15px}
+ .strip{gap:3px}.strip span{font-size:11px}.edge{font-size:13px}.band{gap:5px}.band>small{width:3em}
+ footer{gap:6px}footer a{padding:10px 8px;font-size:13px}
+ nav.open .tree{columns:1}.leaf{max-width:280px}li{padding-left:14px}.number{font-size:12px}
+}
+@media print{
+ :root{color-scheme:light;--bg:white;--paper:white;--ink:#182729;--accent:#005e5a;--sub:#334e50;--muted:#506564;--line:#ccc;--thin:#f0f4f3;--soft:#fff4e7;--hot:#8b4c15}
+ body{font:11pt/1.65 "Microsoft YaHei",sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+ main,.wrap{display:block;width:100%}nav{position:static}.tools,.mobile-nav,footer,.note,.refs{display:none}
+ .tree,.cap,article,html.ready article:not(.chosen),html.ready .recap:not(.chosen){display:block}
+ article,.recap{break-before:page;padding:0;border:0}.tree .leaf{line-height:20px}.diagram{break-inside:avoid}
+ details::details-content{display:block;content-visibility:visible}input[type=range]{display:none}
+}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<div class="brand"><svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="2" width="26" height="24" rx="5" fill="currentColor"/><path d="M6 7h2m5 0h2m5 0h2M6 21h2m5 0h2m5 0h2" stroke="var(--bg)" stroke-width="2" stroke-linecap="round"/><path d="M11 10l7 4-7 4Z" fill="var(--bg)"/></svg><b>GifAgent</b><h1>从一个像素到一张动图</h1></div>
+<div class="tools"><a href="gifagent-learning-map.md">阅读大纲</a><button id="print" type="button">打印全图与讲义</button></div>
+</div></header>
+<main class="wrap">
+<nav aria-label="线性学习导图">
+<div class="mobile-nav"><select aria-label="跳至知识点"></select><button type="button" aria-expanded="false" aria-controls="map">展开导图</button></div>
+<div class="cap"><strong>影像与模型</strong><span class="number" id="count">01 / 15</span></div>
+<div class="tree" id="map">
+<section><h3><i>Ⅰ</i>看懂画面</h3><div><a class="leaf" href="#s01"><span>01</span>像素与颜色</a>
+<a class="leaf" href="#s02"><span>02</span>帧率与时间</a>
+<a class="leaf" href="#s03"><span>03</span>解码与抽帧</a>
+</div></section>
+<section><h3><i>Ⅱ</i>找到时刻</h3><div><a class="leaf" href="#s04"><span>04</span>特征与模型</a>
+<a class="leaf" href="#s05"><span>05</span>视频定位</a>
+<a class="leaf" href="#s06"><span>06</span>视觉打分</a>
+</div></section>
+<section><h3><i>Ⅲ</i>划出片段</h3><div><a class="leaf" href="#s07"><span>07</span>补采与合并</a>
+<a class="leaf" href="#s08"><span>08</span>描述与摘要</a>
+<a class="leaf" href="#s09"><span>09</span>转场与动作</a>
+</div></section>
+<section><h3><i>Ⅳ</i>做成动图</h3><div><a class="leaf" href="#s10"><span>10</span>去重与质检</a>
+<a class="leaf" href="#s11"><span>11</span>导出排序</a>
+<a class="leaf" href="#s12"><span>12</span>动图编码</a>
+</div></section>
+<section><h3><i>Ⅴ</i>理解偏好<small>进阶</small></h3><div><a class="leaf" href="#s13"><span>13</span>向量检索</a>
+<a class="leaf" href="#s14"><span>14</span>偏好学习</a>
+<a class="leaf" href="#s15"><span>15</span>效果验证</a>
+</div></section>
+</div>
+</nav>
+<div class="book">
+<article id="s01" data-stage="看懂画面" aria-labelledby="t01">
+<div class="meta"><span>Ⅰ　看懂画面</span><span>RGB、灰度、分辨率</span></div>
+<h2 id="t01">像素与颜色</h2>
+<p><strong>电脑怎么记住一颗橙色的球？</strong> 把一张图放大到能看见格子，每一格是一个像素。分辨率写作宽 × 高，它告诉你格子有多少。</p>
+<div class="diagram" id="diag1"></div>
+<ul>
+<li><strong>颜色通道</strong>　用 8 位 RGB 表示时，每格存红、绿、蓝三个 0–255 的数。例如 <code>(240, 120, 30)</code> 偏橙。OpenCV 常按 BGR 排列，同一颜色要写成 <code>(30, 120, 240)</code>。</li>
+<li><strong>灰度</strong>　把颜色按亮度合成一个数，便于比较明暗。项目抽帧后先算整张图的灰度均值，当前阈值是 10，均值要大于 10 才通过这一项。</li>
+<li><strong>缩放</strong>　减少像素可以降低处理成本，也会丢掉细节。等比缩放保持宽高比，球看起来仍然是圆的。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>宽 1920 缩到 640，高 1080 就缩到 360。像素总数从 2,073,600 降到 230,400，只有原来的 1/9。小球直径如果原来只有 9 像素，缩完只剩约 3 像素。</p>
+</blockquote>
+<details><summary>自测 · 一张均匀灰图和一张黑白棋盘，平均亮度相同。能靠这一步认出棋盘吗？</summary>
+<p>不能。均值丢掉了像素的位置和分布。棋盘有很多黑白交界，比较相邻像素的差异就能发现。第 10 步会用到这个思路。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 3 处</small></summary><div><a href="../app/pipeline/stages/sample.py#L62" target="_blank" rel="noopener"><span>灰度均值与过滤</span><code>app/pipeline/stages/sample.py · L62</code></a>
+<a href="../app/services/frame_extract.py#L137" target="_blank" rel="noopener"><span>抽帧尺寸</span><code>app/services/frame_extract.py · L137</code></a>
+<a href="../app/services/temporal_evidence.py#L80" target="_blank" rel="noopener"><span>BGR 转灰度和 HSV</span><code>app/services/temporal_evidence.py · L80</code></a>
+</div></details>
+</article>
+<article id="s02" data-stage="看懂画面" aria-labelledby="t02">
+<div class="meta"><span>Ⅰ　看懂画面</span><span>帧间隔、时间戳、窗口</span></div>
+<h2 id="t02">帧率与时间</h2>
+<p><strong>一秒钟里有多少张画面？</strong> 视频把许多张静态图按时间播放。单张图叫一帧，时间戳告诉播放器何时显示它。</p>
+<div class="diagram" id="diag2"></div>
+<ul>
+<li><strong>帧率 fps</strong>　恒定 25 fps 表示每秒 25 帧，帧间隔为 <code>1 ÷ 25 = 0.04 秒</code>。可变帧率视频的间隔可能不同，要看每帧的显示时间戳（PTS）。</li>
+<li><strong>时间点与窗口</strong>　20 秒是一个位置。<code>[17, 23)</code> 表示从第 17 秒开始、到第 23 秒前结束，时长 6 秒。单帧能展示球的位置，连续帧才能说明它在落下还是弹起。</li>
+<li><strong>三种节奏</strong>　原片有自己的播放节奏，分析可以只挑少数时刻，导出还可以另设播放帧率。三者各有用途。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>在从 0 秒起、恒定 25 fps 的例子里，42 秒共 1,050 帧。第 20 秒对应从 0 开始编号的第 500 帧。截取 [17, 23) 会覆盖 150 帧。</p>
+</blockquote>
+<details><summary>自测 · 把分析频率从每秒 4 帧改到每秒 8 帧，原片会变快吗？</summary>
+<p>不会。同样的 6 秒内，分析用的时刻从约 24 个增加到约 48 个。原片的时间戳和时长都没有变。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 3 处</small></summary><div><a href="../app/pipeline/stages/discover.py#L15" target="_blank" rel="noopener"><span>读取总时长</span><code>app/pipeline/stages/discover.py · L15</code></a>
+<a href="../app/services/temporal_evidence.py#L64" target="_blank" rel="noopener"><span>按较低频率重采样</span><code>app/services/temporal_evidence.py · L64</code></a>
+<a href="../app/services/gif_windows.py#L11" target="_blank" rel="noopener"><span>导出窗口</span><code>app/services/gif_windows.py · L11</code></a>
+</div></details>
+</article>
+<article id="s03" data-stage="看懂画面" aria-labelledby="t03">
+<div class="meta"><span>Ⅰ　看懂画面</span><span>容器、关键帧、采样</span></div>
+<h2 id="t03">解码与抽帧</h2>
+<p><strong>为什么能直接看第 20 秒？</strong> MP4、MKV 是装载视频流、音频流等内容的容器。H.264 这样的编码方式把画面压缩成数据，解码器再把数据还原成可处理的像素。</p>
+<div class="diagram" id="diag3"></div>
+<ul>
+<li><strong>读取与定位</strong>　项目先用 ffprobe 查询时长。FFmpeg 根据 <code>-ss</code> 定位到指定时间。帧间压缩的视频可能需要从较早的关键帧开始解码。关键帧服务于解码，代表帧服务于选片。</li>
+<li><strong>抽帧</strong>　程序给出若干目标秒数，每个时刻提取一张宽 640 的 JPEG，记录时间戳和路径。JPEG 是给后续分析用的静态图，原视频仍保留连续画面。</li>
+<li><strong>采样盲区</strong>　抽得越稀，推理次数通常越少，但短暂动作可能完全落在两个采样点之间。后面的模型只能判断实际收到的输入。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>只沿 7 秒网格取图，会看到 7、14、21、28、35 秒。若触地只发生在 19.8–20.2 秒，这五张图全都错过了触地瞬间。第 05 步会补充别的时刻。</p>
+</blockquote>
+<details><summary>自测 · 只拿到第 14 秒和第 21 秒两张 JPEG，怎样得到中间的真实动作？</summary>
+<p>回到原视频解码这段时间。仅凭两张图，可以猜测中间发生了什么，却无法恢复真实的每一帧。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 3 处</small></summary><div><a href="../app/pipeline/stages/discover.py#L10" target="_blank" rel="noopener"><span>探测视频</span><code>app/pipeline/stages/discover.py · L10</code></a>
+<a href="../app/services/frame_extract.py#L54" target="_blank" rel="noopener"><span>FFmpeg 定位与缩放</span><code>app/services/frame_extract.py · L54</code></a>
+<a href="../app/pipeline/stages/sample.py#L33" target="_blank" rel="noopener"><span>生成时间网格</span><code>app/pipeline/stages/sample.py · L33</code></a>
+</div></details>
+</article>
+<article id="s04" data-stage="找到时刻" aria-labelledby="t04">
+<div class="meta"><span>Ⅱ　找到时刻</span><span>权重、训练、推理</span></div>
+<h2 id="t04">特征与模型</h2>
+<p><strong>怎样把画面变成判断？</strong> 先找能描述画面的数字，叫作特征。平均亮度是人指定的特征，神经网络也能从大量样本中学出表示形状、物体与动作的特征。</p>
+<div class="diagram" id="diag4"></div>
+<ul>
+<li><strong>模型与规则</strong>　把一组输入数字经过带权重的计算，得到分数、文字或另一组数字。权重决定各种信号如何组合。像“平均亮度大于 10”这样的固定规则，改一个配置就能改变判断。</li>
+<li><strong>训练与推理</strong>　训练时，对照样本的目标计算误差，再调整权重。推理时，使用已经学到的权重处理新输入。GifAgent 平时调用视觉模型做推理，第 14 步另有小模型训练。</li>
+<li><strong>读懂名字</strong>　Qwen3-VL 是视觉语言模型系列，8B 表示约 80 亿个参数，Q8 指权重采用约 8 位的量化表示，用较少存储表达数值，可能损失精度。Ollama 是运行和调用模型的工具。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>看见一个明亮的橙色圆形区域，可以量出亮度、面积和位置。要判断它是球、灯还是图案，还得看周围画面。如果目标是识别“弹起”，又需要时间顺序。</p>
+</blockquote>
+<details><summary>自测 · 把筛选门槛从 0.55 改成 0.60，模型学会了新知识吗？</summary>
+<p>没有。输入和模型输出都可以保持不变，改变的是程序对分数的处理。训练才会利用样本更新模型参数。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 3 处</small></summary><div><a href="../configs/models.yaml#L8" target="_blank" rel="noopener"><span>模型和运行配置</span><code>configs/models.yaml · L8</code></a>
+<a href="../app/pipeline/scoring.py#L165" target="_blank" rel="noopener"><span>调用视觉模型</span><code>app/pipeline/scoring.py · L165</code></a>
+<a href="../app/services/curve_training.py#L581" target="_blank" rel="noopener"><span>对照真正更新权重的训练循环</span><code>app/services/curve_training.py · L581</code></a>
+</div></details>
+</article>
+<article id="s05" data-stage="找到时刻" aria-labelledby="t05">
+<div class="meta"><span>Ⅱ　找到时刻</span><span>Lighthouse、区间重叠</span></div>
+<h2 id="t05">视频定位</h2>
+<p><strong>上千帧里，先把哪几张送去细看？</strong> 这一步尽量找全值得检查的时刻。漏掉的好片段很难靠最后的排序救回来。</p>
+<div class="diagram" id="diag5"></div>
+<ul>
+<li><strong>共同起点</strong>　桌面默认的 <code>lighthouse_union</code> 先按 7 秒生成网格，从中分散选最多 24 个基础点。没有网格点时可取视频中点。A、B 两路都使用这些点。</li>
+<li><strong>A 路补空隙，B 路按内容补点</strong>　A 反复平分较大的时间空隙，最多补 6 点。B 用 Lighthouse 寻找“画面有吸引力、动作清楚且完整的时刻”。CLIP 提供图文特征，SlowFast 提供时序特征，CG-DETR 据此提出带分数的时间区间，最多补 6 个区间中点。</li>
+<li><strong>控制重复</strong>　先排除与基础点冲突的中点。提案按分数从高到低选择，两个区间的交集时长除以并集时长叫 IoU。与已选提案的 IoU 达到 0.6 时抑制重复提案，这叫非极大值抑制（NMS）。两路共用相同时刻的抽帧和评分，粗采最多 36 个不同时刻。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>假设模型提出 [18, 22) 和 [18.5, 22.5)，前一个分高。交集 3.5 秒，并集 4.5 秒，IoU 约 0.78。保留前者的中点 20 秒，触地画面就有机会被看到。</p>
+</blockquote>
+<details><summary>自测 · A、B 两路各最多 30 个粗采点，为什么合起来最多只有 36 个？</summary>
+<p>最多 24 个基础点是共享的，另有两组最多 6 个的补点，所以是 24 + 6 + 6。短片、重合点、提案不足和暗帧过滤都可能让实际评分数更少。这个上限不包括定位模型内部处理的画面和后续补采。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 4 处</small></summary><div><a href="../app/services/lighthouse.py#L128" target="_blank" rel="noopener"><span>两路规划</span><code>app/services/lighthouse.py · L128</code></a>
+<a href="../app/services/lighthouse.py#L58" target="_blank" rel="noopener"><span>提案去重</span><code>app/services/lighthouse.py · L58</code></a>
+<a href="../scripts/lighthouse_worker.py#L134" target="_blank" rel="noopener"><span>定位模型</span><code>scripts/lighthouse_worker.py · L134</code></a>
+<a href="../app/pipeline/stages/sample.py#L33" target="_blank" rel="noopener"><span>共享抽帧</span><code>app/pipeline/stages/sample.py · L33</code></a>
+</div></details>
+</article>
+<article id="s06" data-stage="找到时刻" aria-labelledby="t06">
+<div class="meta"><span>Ⅱ　找到时刻</span><span>VLM、提示词、双门槛</span></div>
+<h2 id="t06">视觉打分</h2>
+<p><strong>模型说“值得看”，程序怎么接住这句话？</strong> 视觉语言模型（VLM）同时接收画面和提示词。提示词说明任务、评分标准与输出格式，程序再解析返回的 JSON，并检查数值是否合法。</p>
+<div class="diagram" id="diag6"></div>
+<ul>
+<li><strong>模型输出</strong>　当前 <code>adult</code> 提示词分别询问动图价值 <code>gif_worthiness</code> 和特定成人行为的显性程度 <code>sex_act</code>。后者只适用于这里的内容目标，不能拿来度量一般运动强度。</li>
+<li><strong>程序判断</strong>　整数百分制的 75 会转成 0.75。两项分别达到 0.55 和 0.40 才保留。解析失败和成功解析出低分是两种情况，排查时要分开看。</li>
+<li><strong>生成成本</strong>　模型逐个生成称为 token 的文字单元。当前两轮策略 <code>two_tier</code> 先只要数字，再给代表帧补描述。低温度、<code>top_k=1</code> 和固定种子用来减少随机变化，仍要记录模型及运行环境。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>独立算例　假设返回 <code>{&quot;gif_worthiness&quot;:75,&quot;sex_act&quot;:50}</code>。换算成 0.75 和 0.50，两项都过线，进入下一步。0.75 只是按提示词给出的价值分，无法据此推断有 75% 的人会喜欢。</p>
+</blockquote>
+<details><summary>自测 · 一帧得分 90 和 39，另一帧得分 56 和 45，哪一帧留下？</summary>
+<p>只有第二帧。第一帧的领域分 0.39 未过 0.40。第二帧两项合格，但它的价值分 0.56 还不足以触发下一步的补采。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 4 处</small></summary><div><a href="../app/pipeline/prompts.py#L111" target="_blank" rel="noopener"><span>提示词与生成参数</span><code>app/pipeline/prompts.py · L111</code></a>
+<a href="../app/pipeline/scoring.py#L235" target="_blank" rel="noopener"><span>解析和归一化</span><code>app/pipeline/scoring.py · L235</code></a>
+<a href="../app/pipeline/scoring.py#L335" target="_blank" rel="noopener"><span>保留条件</span><code>app/pipeline/scoring.py · L335</code></a>
+<a href="../app/pipeline/stages/vlm.py#L219" target="_blank" rel="noopener"><span>阶段筛选</span><code>app/pipeline/stages/vlm.py · L219</code></a>
+</div></details>
+</article>
+<article id="s07" data-stage="划出片段" aria-labelledby="t07">
+<div class="meta"><span>Ⅲ　划出片段</span><span>高分点、分组、代表帧</span></div>
+<h2 id="t07">补采与合并</h2>
+<p><strong>一个高分时刻，怎样变成一组候选画面？</strong> 先回到高分点的前后补充观察，再把符合条件的时刻归到一起。每组挑出一张代表帧，它的时间就是后面找动作的参考点，称为锚点。</p>
+<div class="diagram" id="diag7"></div>
+<ul>
+<li><strong>补采</strong>　已保留的帧中，价值分达到 0.58 才触发。当前半径和步长都是 8 秒，因此优先检查前后各 8 秒的位置，略过已有和越界的点。A、B 各自计划，重复的请求共享结果。</li>
+<li><strong>合并</strong>　同一路按时间排序，相邻间隔不超过 15 秒，两帧价值分都至少 0.50，合并后整组跨度不超过 18 秒。代表帧优先比较第 11 步的内容分。如果多帧组的代表帧价值分低于 0.58，就退回单帧候选。</li>
+<li><strong>证据范围</strong>　组的起止只说明哪些时刻提供了线索。最终导出哪几秒，还得根据转场和动作边界重新决定。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>假设第 20 秒已过双门槛且价值分为 0.75，补采目标为 12、28 秒。28 秒已经在共同网格里，只需补 12 秒。再假设同一路有 12、20、28、36 四个高分点，前三个跨度 16 秒，加入 36 秒就跨度 24 秒，因此要另开一组。</p>
+</blockquote>
+<details><summary>自测 · 12、20、28 秒归到一组，动图就一定有 16 秒吗？</summary>
+<p>不一定。16 秒是最早和最晚证据点相差的时间。完全可以围绕第 20 秒取 [17, 23) 这 6 秒，后面再从原片读取区间内的所有画面。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 3 处</small></summary><div><a href="../app/pipeline/scoring.py#L298" target="_blank" rel="noopener"><span>计算补采时刻</span><code>app/pipeline/scoring.py · L298</code></a>
+<a href="../app/pipeline/stages/refine.py#L75" target="_blank" rel="noopener"><span>分路补采</span><code>app/pipeline/stages/refine.py · L75</code></a>
+<a href="../app/services/clip_merge.py#L14" target="_blank" rel="noopener"><span>分组与代表帧</span><code>app/services/clip_merge.py · L14</code></a>
+</div></details>
+</article>
+<article id="s08" data-stage="划出片段" aria-labelledby="t08">
+<div class="meta"><span>Ⅲ　划出片段</span><span>看图、文本、标签</span></div>
+<h2 id="t08">描述与摘要</h2>
+<p><strong>谁看过画面，谁只读了文字？</strong> 先弄清每个模型收到了什么，就能判断一条描述的证据有多强。</p>
+<div class="diagram" id="diag8"></div>
+<ul>
+<li><strong>视觉描述</strong>　粗采和补采先拿分数，程序把候选临时分组，选代表帧交给 Qwen3-VL 补 <code>caption</code>（画面描述）和 <code>emotional_core</code>（情绪）。当前补描述上限是 150 帧。</li>
+<li><strong>文字整理</strong>　桌面分阶段流程再按组生成候选，尝试让大语言模型（LLM，配置为 <code>deepseek-v4-flash</code>）读取描述与情绪，写出 <code>summary</code> 和 <code>tags</code>。Direct 路径跳过这次逐段调用，另做视频级概括。</li>
+<li><strong>判断依据</strong>　结构化输出便于程序读取，也可能包含推测。文字摘要无法补回没拍到或没采到的动作。要确认动作顺序，需要核对多帧。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>一张图可以写成“橙球紧贴地面，背景是球场”，标签可以是“球场、橙球”。若摘要写成“球弹起后又被接住”，其中“被接住”需要额外画面支持。</p>
+</blockquote>
+<details><summary>自测 · 标签里出现了“落地反弹”，能据此确定剪辑包含完整反弹吗？</summary>
+<p>还不能。先看文字依据来自哪一帧，再把最终窗口内的画面按时间排好，找出下落、触地和上升三个阶段。即使摘要准确，裁剪时也可能切掉最后一步。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 3 处</small></summary><div><a href="../app/pipeline/stages/refine.py#L239" target="_blank" rel="noopener"><span>代表帧补描述</span><code>app/pipeline/stages/refine.py · L239</code></a>
+<a href="../app/pipeline/stages/synthesize.py#L108" target="_blank" rel="noopener"><span>逐段摘要的实际输入</span><code>app/pipeline/stages/synthesize.py · L108</code></a>
+<a href="../app/pipeline/direct.py#L380" target="_blank" rel="noopener"><span>Direct 路径</span><code>app/pipeline/direct.py · L380</code></a>
+</div></details>
+</article>
+<article id="s09" data-stage="划出片段" aria-labelledby="t09">
+<div class="meta"><span>Ⅲ　划出片段</span><span>镜头运动、光流、残差</span></div>
+<h2 id="t09">转场与动作</h2>
+<p><strong>画面变了，是球在动、镜头在动，还是换了镜头？</strong> 先找出镜头边界，在同一段连续画面里定位动作，再比较开头和结尾是否适合循环。</p>
+<div class="diagram" id="diag9"></div>
+<ul>
+<li><strong>比较相邻帧</strong>　HSV 把色相、饱和度、明度分开。项目统计色相与饱和度的分布（直方图），再比较边缘和亮度。突然换景叫硬切，逐渐过渡可能是淡入淡出。画面闪亮后迅速恢复，也可能只是闪光。</li>
+<li><strong>抵消相机运动</strong>　光流跟踪一批明显的角点，RANSAC 从中找出支持同一种整体运动的点。先按这个运动对齐背景，再观察剩余差异（残差）。局部残差能提示球在动，也可能来自遮挡或噪声。</li>
+<li><strong>选择动作窗口</strong>　默认在锚点附近分析约 30 秒，转场扫描用 8 fps，动作分析用 4 fps。把运动强弱按时间画成曲线，在活动段两边寻找较稳定的起止点。主体动作置信度足够高时采用算法建议，否则符合条件时让 VLM 看有序拼图选窗，也可能退回固定窗口。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>球场和看台一起横移，说明相机可能在跟拍。对齐看台后，球仍先下后上。假设 23.4 秒切向观众，选 [17, 23) 可以留下反弹并避开切镜。当前常规窗口配为 2–8 秒，动作窗口偏好 5–8 秒。</p>
+</blockquote>
+<details><summary>自测 · 首尾两帧中球的位置一样，循环就必然自然吗？</summary>
+<p>还要看运动方向和速度。首帧向下、末帧向上，拼接时可能突然反向。还要检查背景、曝光和主体是否连续。自动判断提供线索，不能保证全程跟住同一主体。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 4 处</small></summary><div><a href="../app/services/temporal_evidence.py#L86" target="_blank" rel="noopener"><span>光流和残差</span><code>app/services/temporal_evidence.py · L86</code></a>
+<a href="../app/services/transition_guard.py#L186" target="_blank" rel="noopener"><span>转场与闪光</span><code>app/services/transition_guard.py · L186</code></a>
+<a href="../app/services/action_boundary.py#L472" target="_blank" rel="noopener"><span>动作分析</span><code>app/services/action_boundary.py · L472</code></a>
+<a href="../app/services/action_pipeline.py#L638" target="_blank" rel="noopener"><span>自动选择与视觉复核</span><code>app/services/action_pipeline.py · L638</code></a>
+</div></details>
+</article>
+<article id="s10" data-stage="做成动图" aria-labelledby="t10">
+<div class="meta"><span>Ⅳ　做成动图</span><span>时间窗口、画质、循环</span></div>
+<h2 id="t10">去重与质检</h2>
+<p><strong>两路都找到了反弹，要保留几份？画面够好吗？</strong> 先用最终时间窗口确认重复项，再检查留下的片段是否适合导出。</p>
+<div class="diagram" id="diag10"></div>
+<ul>
+<li><strong>窗口去重</strong>　默认并集模式将起止秒数各保留六位小数，两端都相同才合并，保留当时基础分更高的一份。部分重叠可以共存。纯定时 <code>timed</code> 路径可另按描述向量相似度与峰值时间去重，当前对应设定是相似度至少 0.88 且相隔至多 15 秒，随后还有 15 秒的时间去重。</li>
+<li><strong>三个质量视角</strong>　候选内默认抽 6 帧。技术质量看曝光、过暗过亮像素和边缘起伏（拉普拉斯方差）。时序质量看相邻帧和首尾的变化。电影感看色彩平衡、布光和亮度对比。这里的 Quality MoE 由三组算法协作，项目里的“专家”也可以是统计计算。</li>
+<li><strong>修复与裁决</strong>　出现明确负面证据才尝试修复，可调曝光、对比度、中间调和白平衡。有可比较的样片时，可让 VLM 看修复前后拼图。当前质量检查会影响去留，原样保留和保留修复的候选继续排序。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>A 和 B 都提出 [17, 23)，只留一份。另一个 [16, 22) 虽然和它重叠了 5 秒，仍可通过这一步的窗口去重。接下来要分别检查两个窗口的画质和首尾衔接。</p>
+</blockquote>
+<details><summary>自测 · 加了很多噪点，清晰度指标反而上升，能说明画质变好吗？</summary>
+<p>不能。拉普拉斯方差反映局部亮度的快速变化，噪点也会带来这种变化。要结合曝光、细节、前后帧和实际画面一起判断。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 5 处</small></summary><div><a href="../app/pipeline/stages/rank_dedup.py#L997" target="_blank" rel="noopener"><span>区分两种去重路径</span><code>app/pipeline/stages/rank_dedup.py · L997</code></a>
+<a href="../app/quality_moe/sampling.py#L23" target="_blank" rel="noopener"><span>六帧采样</span><code>app/quality_moe/sampling.py · L23</code></a>
+<a href="../app/quality_moe/experts.py#L201" target="_blank" rel="noopener"><span>质量专家</span><code>app/quality_moe/experts.py · L201</code></a>
+<a href="../app/quality_moe/evaluator.py#L130" target="_blank" rel="noopener"><span>修复与复核</span><code>app/quality_moe/evaluator.py · L130</code></a>
+<a href="../app/pipeline/quality_bridge.py#L319" target="_blank" rel="noopener"><span>决定去留</span><code>app/pipeline/quality_bridge.py · L319</code></a>
+</div></details>
+</article>
+<article id="s11" data-stage="做成动图" aria-labelledby="t11">
+<div class="meta"><span>Ⅳ　做成动图</span><span>权重、基础分、名次</span></div>
+<h2 id="t11">导出排序</h2>
+<p><strong>已经合格的片段，谁排在前面？</strong> 门槛决定能否入围，权重决定入围后的相对次序。下面只描述当前 <code>adult</code> 提示词、基础排序、关闭偏好画像时的常规计算。</p>
+<div class="diagram" id="diag11"></div>
+<ul>
+<li><strong>内容分</strong>　代表帧的动图价值记为 W，领域分记为 S。<code>内容分 = 0.40 × W + 0.60 × S</code>。两项都用 0–1 的值。</li>
+<li><strong>基础导出分</strong>　电影感记为 C。<code>基础分 = 0.80 × 内容分 + 0.20 × C</code>。取不到有效电影感及其后备评分时，计算使用 0.50。技术质量与时序质量还会影响前一步的去留。</li>
+<li><strong>名次与编号</strong>　先按分数从高到低选片，当前每部视频最多取 100 个。选中后再按原视频时间给文件编号。分数有助于比较次序，不能当成用户喜欢的概率。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>沿用第 06 步的分数。若最终代表帧仍是 W = 0.75、S = 0.50，且 C = 0.80，那么内容分为 0.30 + 0.30 = 0.60，基础分为 0.48 + 0.16 = 0.64。</p>
+</blockquote>
+<details><summary>自测 · 另一段的 W = 0.90、S = 0.40、C = 0.60。它的动图价值更高，能排在前面吗？</summary>
+<p>它的内容分同样为 0.60，基础分为 0.60，低于上一段的 0.64。只看 W 会得出相反的判断。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 4 处</small></summary><div><a href="../app/services/export_ranking.py#L79" target="_blank" rel="noopener"><span>两层加权公式</span><code>app/services/export_ranking.py · L79</code></a>
+<a href="../app/pipeline/ranking.py#L246" target="_blank" rel="noopener"><span>基础排序入口</span><code>app/pipeline/ranking.py · L246</code></a>
+<a href="../app/pipeline/stages/rank_dedup.py#L1133" target="_blank" rel="noopener"><span>截取名额</span><code>app/pipeline/stages/rank_dedup.py · L1133</code></a>
+<a href="../app/services/gif_naming.py#L38" target="_blank" rel="noopener"><span>按时间编号</span><code>app/services/gif_naming.py · L38</code></a>
+</div></details>
+</article>
+<article id="s12" data-stage="做成动图" aria-labelledby="t12">
+<div class="meta"><span>Ⅳ　做成动图</span><span>WebP、GIF、播放节奏</span></div>
+<h2 id="t12">动图编码</h2>
+<p><strong>模型只看了几张图，为什么成品还能流畅播放？</strong> 选片阶段留下的是时间范围。编码阶段拿着起止时间，回到原视频读取这段连续画面，应用缩放与必要的修复，再把画面压缩成文件。</p>
+<div class="diagram" id="diag12"></div>
+<ul>
+<li><strong>自动任务</strong>　虽然阶段名叫 <code>gif_clip</code>，当前实际输出为无声、循环的动态 WebP。FFmpeg 使用 <code>libwebp_anim</code>，质量参数 80，宽度设为 720 并等比缩放。使用毫秒时间基，沿用源帧时间节奏，未强制转为 25 fps。</li>
+<li><strong>选择 GIF 时</strong>　指定区间导出还支持 GIF。当前 GIF 配置用 25 fps，先统计适合画面的调色板，再用它编码。单张颜色表最多 256 色，抖动用邻近像素的颜色组合模拟中间色。GIF 帧延时以百分之一秒计，25 fps 恰好每帧 4 个单位。</li>
+<li><strong>取舍</strong>　加大尺寸增加每帧要处理的像素，增加帧率增加每秒处理的画面。实际文件大小还取决于运动、细节和压缩。降低分析采样数主要省推理，无法直接指定成品大小。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>[17, 23) 共 6 秒。示例原片是恒定 25 fps，所以源区间包含 150 帧。质量环节只查看其中 6 张，导出仍从原片取这 6 秒。原片若为 30 fps，同样长度就覆盖 180 帧。</p>
+</blockquote>
+<details><summary>自测 · 已经找到正确的 6 秒，但播放节奏忽快忽慢，先查哪里？</summary>
+<p>先对照源帧时间戳、导出命令里有没有强制 fps、输出帧延时和播放器表现。粗采样的 7 秒间隔决定看哪些时刻，与成品的帧延时是两回事。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 5 处</small></summary><div><a href="../app/pipeline/stages/gif_clip.py#L121" target="_blank" rel="noopener"><span>自动导出</span><code>app/pipeline/stages/gif_clip.py · L121</code></a>
+<a href="../app/pipeline/export_gif.py#L40" target="_blank" rel="noopener"><span>WebP 与 GIF 命令</span><code>app/pipeline/export_gif.py · L40</code></a>
+<a href="../app/quality_moe/repair.py#L629" target="_blank" rel="noopener"><span>缩放与修复</span><code>app/quality_moe/repair.py · L629</code></a>
+<a href="../app/pipeline/clip_export.py#L46" target="_blank" rel="noopener"><span>手动区间导出</span><code>app/pipeline/clip_export.py · L46</code></a>
+<a href="../app/services/gif_encode.py#L48" target="_blank" rel="noopener"><span>GIF 调色板</span><code>app/services/gif_encode.py · L48</code></a>
+</div></details>
+</article>
+<article id="s13" data-stage="理解偏好" aria-labelledby="t13">
+<div class="meta"><span>Ⅴ　理解偏好</span><span>嵌入、相似度、索引</span></div>
+<h2 id="t13">向量检索</h2>
+<p><strong>搜“球落地”，为什么可能找到写着“橙球反弹”的片段？</strong> 关键词检索关心哪些词出现过。嵌入模型（Embedding）把输入表示成一串数字，叫向量，语义相近的输入有机会得到方向相近的向量。</p>
+<div class="diagram" id="diag13"></div>
+<ul>
+<li><strong>相似度</strong>　把向量缩放到长度为 1，叫单位化。两个单位向量对应位置相乘再相加，结果就是余弦相似度。越接近 1，方向越接近。索引帮助找邻居，向量的含义由产生它的模型决定。</li>
+<li><strong>媒体库的文字路线</strong>　<code>nomic-embed-text</code> 把摘要、标签等文字变成向量，项目的 FAISS 媒体索引使用归一化内积。缺文字时，一条后备路线会用 LLaVA 先描述图片，再嵌入文字。描述漏掉的细节很难通过这条路线找回。</li>
+<li><strong>收藏的视觉路线</strong>　收藏检索或可选的收藏重排使用 <code>Qwen3-VL-Embedding-2B</code>。片段取 6 帧，缩放补边到 224×224，得到 2048 维单位向量。这条路线比较多帧画面。它和文字向量属于不同空间，不能直接互相比。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>用二维向量练习。查询为 (1, 0)，片段甲为 (0.8, 0.6)，乙为 (0, 1)。三者长度都是 1，甲与查询的相似度为 0.8，乙为 0。甲更接近查询，但仍可能拍糊了。</p>
+</blockquote>
+<details><summary>自测 · 两个片段的描述都是“橙球在球场”，怎样区分运球和投篮？</summary>
+<p>仅用这句描述生成的向量几乎没有区分依据。可以补上动作和时间信息，或比较多帧视觉向量，再检查实际时间窗口。相似度也无法代替画质判断。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 4 处</small></summary><div><a href="../app/services/embedding.py#L299" target="_blank" rel="noopener"><span>文本与图像后备路线</span><code>app/services/embedding.py · L299</code></a>
+<a href="../app/services/indexer.py#L278" target="_blank" rel="noopener"><span>媒体向量索引</span><code>app/services/indexer.py · L278</code></a>
+<a href="../app/services/favorite_search.py#L155" target="_blank" rel="noopener"><span>收藏检索</span><code>app/services/favorite_search.py · L155</code></a>
+<a href="../scripts/qwen_rank_embed.py#L21" target="_blank" rel="noopener"><span>六帧视觉嵌入</span><code>scripts/qwen_rank_embed.py · L21</code></a>
+</div></details>
+</article>
+<article id="s14" data-stage="理解偏好" aria-labelledby="t14">
+<div class="meta"><span>Ⅴ　理解偏好</span><span>收藏、画像、逻辑回归</span></div>
+<h2 id="t14">偏好学习</h2>
+<p><strong>点一次收藏，哪些东西可能发生变化？</strong> 反馈先成为一条记录。收藏可以直接作为相似检索的参照。文字画像需要另行构建，姿态模型要接入画像排序，还需要捕获评分证据、训练和验证。点一次收藏不会自动改写默认的基础排序。</p>
+<div class="diagram" id="diag14"></div>
+<ul>
+<li><strong>可选的收藏重排</strong>　用第 13 步的视觉向量比较候选和历史收藏。排除当前来源后，每部其他视频取最高相似度，再取最接近的三个来源求平均。把基础分和相似度各自换成这一批里的相对名次（百分位），按 70% 和 30% 合成。可用来源不足三部时退回原顺序。</li>
+<li><strong>默认关闭的文字画像</strong>　把喜欢和不喜欢的片段向量分别求加权中心（质心）。收藏可以给更高权重，较旧反馈可以逐渐减弱。启用且有可用的已发布画像时，可把画像分和基础分混合，当前预设各占一半。</li>
+<li><strong>进阶的姿态偏好模型</strong>　对有人物的片段，可由姿态模型估计人体关键点，提取主体面积、伸展程度、运动平滑度等特征。逻辑回归从反馈中学习每个特征的权重，再把加权结果压到 0–1。L2 正则化限制权重过大。此训练路径默认未开，影子模式只记录对比结果。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>假设同一部原片贡献了 10 条近乎相同的收藏。按来源先取最大值，这部片只贡献一个相似度。若某候选的基础百分位为 0.8，相似度百分位为 0.6，重排分就是 0.7 × 0.8 + 0.3 × 0.6 = 0.74。</p>
+</blockquote>
+<details><summary>自测 · 点了收藏之后，Qwen3-VL 的参数就更新了吗？</summary>
+<p>没有。收藏可以成为检索参照，也可供后续构建画像或单独训练小模型使用。更新参照、重建画像和训练模型是三种不同操作。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 5 处</small></summary><div><a href="../app/services/favorite_rank_math.py#L48" target="_blank" rel="noopener"><span>收藏重排</span><code>app/services/favorite_rank_math.py · L48</code></a>
+<a href="../app/services/preference_memory.py#L537" target="_blank" rel="noopener"><span>画像质心</span><code>app/services/preference_memory.py · L537</code></a>
+<a href="../app/services/curve_source_features.py#L44" target="_blank" rel="noopener"><span>姿态特征</span><code>app/services/curve_source_features.py · L44</code></a>
+<a href="../app/services/curve_training.py#L605" target="_blank" rel="noopener"><span>训练草稿</span><code>app/services/curve_training.py · L605</code></a>
+<a href="../app/services/curve_online.py#L422" target="_blank" rel="noopener"><span>影子与生效模式</span><code>app/services/curve_online.py · L422</code></a>
+</div></details>
+</article>
+<article id="s15" data-stage="理解偏好" aria-labelledby="t15">
+<div class="meta"><span>Ⅴ　理解偏好</span><span>查准、查全、数据泄漏</span></div>
+<h2 id="t15">效果验证</h2>
+<p><strong>怎么知道这次改动真的选得更好？</strong> 先分清三件事。好片段有没有找到，找到了有没有排在前面，导出的动作有没有被剪断。三种问题要看不同证据。</p>
+<div class="diagram" id="diag15"></div>
+<ul>
+<li><strong>查准与查全</strong>　前 K 个里好片段所占比例叫 Precision@K。所有已知好片段里，有多少出现在前 K 个，叫 Recall@K。若只给已导出的片段打分，就不知道漏掉了多少好片段，需要另有全片标注或抽查未入选区间。</li>
+<li><strong>名次与盲评</strong>　NDCG（归一化折损累计增益）给靠前的结果更高的权重，再看实际得分与理想排序得分的比值。比较两个版本时，固定视频和名额，隐藏方案名，一次只改一项。项目 <code>_compute_metrics</code> 里的 Like@20 用留出集全部喜欢数作分母，Dislike@20 用 20 作分母。</li>
+<li><strong>防止泄漏</strong>　相邻片段可能只差几帧，要按原视频拆分训练集、开发集和最终留出集。训练集学权重并计算标准化所需的均值与标准差，开发集挑方案，最终留出集检验对新视频的表现。用同一份留出结果反复调参，会高估效果。</li>
+</ul>
+<blockquote><small>举例</small>
+<p>假设人工在完整视频里标了 10 个好片段，其中 3 个进入前 5。Precision@5 = 3/5 = 60%，Recall@5 = 3/10 = 30%。若系统一共只找到了 4 个好片段，无论如何重排，前 5 最多也只能找回 4 个。</p>
+</blockquote>
+<details><summary>自测 · 你喜欢的反弹片段没有出现在前 5，应该先看哪个中间结果？</summary>
+<p>先看排序前有没有覆盖第 20 秒的合格窗口。没有就回查采样、暗帧过滤、双门槛、动作边界、去重和质检。有就查各分数、排序模式与名额。若名次正确但成品缺帧，再核对导出窗口和时间戳。</p>
+</details>
+
+<details class="refs"><summary>去源码里看 <small>· 4 处</small></summary><div><a href="../app/services/preference_evaluation.py#L367" target="_blank" rel="noopener"><span>指标的分子与分母</span><code>app/services/preference_evaluation.py · L367</code></a>
+<a href="../app/services/preference_evaluation.py#L203" target="_blank" rel="noopener"><span>按原视频检查重叠</span><code>app/services/preference_evaluation.py · L203</code></a>
+<a href="../app/services/curve_training.py#L647" target="_blank" rel="noopener"><span>仅用训练集做标准化</span><code>app/services/curve_training.py · L647</code></a>
+<a href="../app/quality_lab/favorite_verdict.py#L15" target="_blank" rel="noopener"><span>盲评判定</span><code>app/quality_lab/favorite_verdict.py · L15</code></a>
+</div></details>
+</article>
+<div id="recap" class="recap"><h2>学完后，试着讲一遍</h2>
+<p>合上笔记，试着解释<strong>为什么系统只精看了 42 秒视频中的少量画面，仍能导出一段 6 秒的连续动作。</strong></p>
+<p>先说清楚像素和时间戳，再用自己的话讲出“找时刻 → 给单帧打分 → 聚成候选 → 找动作起止 → 质检和排序 → 读原片编码”。最后挑一个失败例子，指出应该回到哪一环检查。</p>
+<table>
+<thead>
+<tr>
+<th>想沿着代码看</th>
+<th>看这些阶段</th>
+<th>优先观察</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>找到哪些时刻</td>
+<td><code>discover → sample → vlm</code></td>
+<td>总时长、采样时刻、暗帧数、原始分、是否过门槛</td>
+</tr>
+<tr>
+<td>怎么把点变成段</td>
+<td><code>refine → synthesize</code></td>
+<td>新增时间点、分组、代表帧、描述从哪里来</td>
+</tr>
+<tr>
+<td>为什么留下这段</td>
+<td><code>rank_dedup</code></td>
+<td>最终起止、重复窗口、质量决定、基础分、名次</td>
+</tr>
+<tr>
+<td>文件为什么这样播放</td>
+<td><code>gif_clip → materialize</code></td>
+<td>源片区间、实际格式、帧时间、发布清单</td>
+</tr>
+</tbody>
+</table>
+<p>以上算例仅用于手算和读代码，没有使用真实视频或用户评分。</p>
+</div>
+<footer><a id="prev" href="#s01">上一节</a><a id="next" href="#s02">下一节</a></footer>
+<p class="note">2026-12-19 · 以工作区的<a href="../app/ui/tabs/control.py#L177" target="_blank" rel="noopener">桌面新任务</a>和<a href="../configs/models.yaml" target="_blank" rel="noopener">源码配置</a>为准，旧任务以自己的配置快照为准。例片设定为 42 秒、1920×1080、25 fps。小球演示影像原理，评分数字单独用于手算，均非真实视频或用户评分。前 12 节讲自动选片，最后 3 节为进阶内容。</p>
+</div>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id), all=sel=>Array.from(document.querySelectorAll(sel));
+const steps=all('article'), pages=[...steps,el('recap')], menu=all('.leaf'), pick=document.querySelector('select'), toggle=document.querySelector('.mobile-nav button'), nav=document.querySelector('nav');
+const names=steps.map(p=>p.querySelector('h2').textContent).concat('串起全流程');
+const num=i=>String(i+1).padStart(2,'0');
+pages.forEach((p,i)=>pick.add(new Option((i===15?'复习':num(i))+' · '+names[i],p.id)));
+function expand(show){nav.classList.toggle('open',show);toggle.setAttribute('aria-expanded',String(show));toggle.textContent=show?'收起导图':'展开导图'}
+function showPage(){
+ const i=Math.max(0,pages.findIndex(p=>p.id===location.hash.slice(1)));
+ pages.forEach((p,k)=>p.classList.toggle('chosen',i===k));
+ menu.forEach((a,k)=>{if(i===k)a.setAttribute('aria-current','step');else a.removeAttribute('aria-current')});
+ all('nav section').forEach((s,k)=>s.classList.toggle('active',Math.floor(i/3)===k));
+ el('count').textContent=i<15?num(i)+' / 15':'复习';
+ pick.value=pages[i].id;expand(false);
+ el('prev').hidden=i===0;el('prev').href='#'+pages[Math.max(0,i-1)].id;el('prev').textContent='← '+(names[i-1]||'');
+ el('next').href='#'+pages[(i+1)%pages.length].id;el('next').textContent=(i===15?'回到起点':names[i+1])+' →';
+ document.title=(i===15?'复习':num(i))+' · '+names[i]+' | GifAgent 学习地图';
+ document.documentElement.classList.add('ready');
+ requestAnimationFrame(()=>window.scrollTo(0,0));
+}
+toggle.onclick=()=>expand(!nav.classList.contains('open'));
+pick.onchange=()=>location.hash=pick.value;
+menu.forEach(a=>a.onclick=()=>expand(false));
+window.addEventListener('hashchange',showPage);
+document.addEventListener('keydown',e=>{
+ if(e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;
+ if(e.key==='ArrowRight')el('next').click();
+ if(e.key==='ArrowLeft'&&!el('prev').hidden)el('prev').click();
+});
+el('print').onclick=()=>window.print();
+let oldOpen=[];
+window.addEventListener('beforeprint',()=>{oldOpen=all('article details:not(.refs):not([open])');oldOpen.forEach(d=>d.open=true)});
+window.addEventListener('afterprint',()=>oldOpen.forEach(d=>d.open=false));
+showPage();
+function diagram(k,html){el('diag'+k).innerHTML=html}
+function svg(w,h,label,art){return '<svg role="img" aria-label="'+label+'" viewBox="0 0 '+w+' '+h+'">'+art+'</svg>'}
+function ball(x,y,r){return '<circle cx="'+x+'" cy="'+y+'" r="'+r+'" fill="var(--mark)"/><path d="M '+(x-r*.62)+' '+(y-r*.32)+' q '+r*.21+' '+(-r*.42)+' '+r*.68+' '+(-r*.4)+'" stroke="var(--soft)" fill="none" stroke-linecap="round" stroke-width="'+r*.19+'"/>'}
+const controller=(id,label,min,max,value,unit='')=>'<div class="ctl"><label for="'+id+'">'+label+'</label><output id="'+id+'o" for="'+id+'">'+value+unit+'</output><input id="'+id+'" type="range" min="'+min+'" max="'+max+'" value="'+value+'"></div>';
+function observe(id,fn,unit=''){const run=()=>{let v=Number(el(id).value);el(id+'o').value=v+unit;fn(v)};el(id).oninput=run;run()}
+function flow(...steps){return '<div class="flow">'+steps.map(s=>'<div><b>'+s[0]+'</b><small>'+s[1]+'</small></div>').join('<i aria-hidden="true">→</i>')+'</div>'}
+function film(){return '<div class="strip">'+[19.4,19.6,19.8,20,20.2,20.4,20.6].map((t,i)=>'<span class="'+(i===3?'hot':'')+'">'+svg(74,58,'第 '+t+' 秒的球位示意','<path d="M4 49H70" stroke="var(--muted)"/>'+ball(16+i*7,41-9*Math.abs(i-3),8))+t.toFixed(1)+'s</span>').join('')+'</div>'}
+const dots=(title,points,extra=[],end=42)=>'<div class="band"><small>'+title+'</small><div class="track">'+points.map(x=>'<em style="left:'+100*x/end+'%"></em>').join('')+extra.map(x=>'<em class="extra" style="left:'+100*x/end+'%"></em>').join('')+'</div><span>'+new Set([...points,...extra]).size+' 点</span></div>';
+const bar=(title,left,span,label,orange=false)=>'<div class="band"><small>'+title+'</small><div class="track"><i class="bar '+(orange?'dif':'')+'" style="left:'+left+'%;width:'+span+'%"></i></div><span>'+label+'</span></div>';
+diagram(1,'<div class="visual"><div id="sprite"></div><div>'+controller('grid','球的直径',6,24,14,' px')+'<div class="edge"><span>放大看像素</span><b id="square"></b></div></div></div>');
+observe('grid',n=>{
+ let a='';
+ for(let i=0;i<n;i++)for(let j=0;j<n;j++){
+  const x=(i+.5)/n*2-1,y=(j+.5)/n*2-1;
+  const fill=x*x+y*y>1?'var(--line)':(x+.32)**2+(y+.4)**2<.038?'var(--soft)':(x+.2)**2+(y+.21)**2>1?'var(--hot)':'var(--mark)';
+  a+='<rect x="'+i+'" y="'+j+'" width=".94" height=".94" rx=".07" fill="'+fill+'"/>';
+ }
+ el('sprite').innerHTML=svg(n,n,'橙球的像素网格',a);
+ el('sprite').firstElementChild.style.cssText='width:124px;height:124px';
+ el('square').textContent=n+' × '+n+' 网格';
+},' px');
+diagram(2,film()+'<div class="edge"><b>下落 → 触地 → 反弹</b><span>示意图每隔 0.2 秒取一帧</span></div>');
+diagram(3,controller('gap','等间隔取图',1,10,7,' 秒')+'<div id="timed"></div><div class="edge"><span>0 秒</span><b id="hit"></b><span>42 秒</span></div>');
+observe('gap',g=>{
+ const points=Array.from({length:Math.floor(41/g)},(_,i)=>(i+1)*g);
+ el('timed').innerHTML=dots('定时',points);
+ el('hit').textContent=points.includes(20)?'采到了第 20 秒':'错过了第 20 秒';
+},' 秒');
+diagram(4,flow(['输入','图像与问题'],['模型推理','使用已有权重'],['输出','分数或文字']));
+const base=[7,14,21,28,35];
+diagram(5,dots('共用',base)+dots('A 路',base,[3.5,10.5,17.5,24.5,31.5,38.5])+dots('B 路',base,[20])+'<div class="edge"><b>● 基础点</b><span class="hot">◆ 各路补点</span><span>例片 42 秒，B 路只补 20 秒</span></div>');
+diagram(6,'<div class="calc">'+controller('w6','动图价值',0,100,75)+controller('s6','领域分',0,100,50)+'</div><div class="edge"><span>双门槛 55、40</span><b aria-live="polite" id="gate"></b></div>');
+function gate(){const [w,s]=['w6','s6'].map(k=>Number(el(k).value));el('gate').textContent=(w<55||s<40)?'未通过初筛':w>=58?'保留，触发补采':'保留，暂不补采'}
+['w6','s6'].forEach(x=>observe(x,gate));
+diagram(7,flow([ '12 秒','补采' ],['20 秒','锚点'],['28 秒','已有']));
+el('diag7').insertAdjacentHTML('beforeend','<div class="edge"><b>同组跨度 16 秒</b><span>36 秒将使总跨度超过 18 秒，另开一组</span></div>');
+diagram(8,flow(['代表帧','第 20 秒'],['VLM 描述','橙球紧贴地面'],['LLM 标签','球场、橙球']));
+diagram(9,film()+'<div class="edge"><span>起点 17 秒</span><b>20 秒触地</b><span>终点 23 秒</span><span class="hot">23.4 秒切镜</span></div>');
+diagram(10,bar('A 路',20,75,'17–23 秒')+bar('B 路',20,75,'17–23 秒')+bar('另一个',7.5,75,'16–22 秒',true)+'<div class="edge"><b>同窗合并后留下 2 段</b><span>重叠的部分有 5 秒</span></div>');
+diagram(11,'<div class="calc">'+controller('w11','动图价值',55,100,75)+controller('domain11','领域分',40,100,50)+controller('c11','电影感',0,100,80)+'<div class="edge" aria-live="polite"><span id="content11"></span><b id="score11"></b></div></div>');
+function rank(){const [w,s,c]=['w11','domain11','c11'].map(k=>Number(el(k).value)/100);const p=w*.4+s*.6;el('content11').textContent='内容分 '+p.toFixed(3);el('score11').textContent='基础分 '+(p*.8+c*.2).toFixed(3)}
+['w11','domain11','c11'].forEach(x=>observe(x,rank));
+diagram(12,controller('fps','原片恒定帧率',15,60,25,' fps')+'<div class="edge"><span>6 秒内质检取 6 帧</span><b id="fcount"></b></div>');
+observe('fps',n=>el('fcount').textContent='同一段原片共 '+6*n+' 帧',' fps');
+diagram(13,'<div class="visual">'+svg(166,106,'查询向右，甲与查询夹角较小，乙与查询垂直','<g fill="none" stroke-width="2"><path d="M15 91h123m-6-4 6 4-6 4" stroke="var(--sub)"/><path d="M15 91l92-69m-7 0h7v7" stroke="var(--accent)"/><path d="M15 91V9m-4 6 4-6 4 6" stroke="var(--mark)"/></g><g fill="var(--ink)" font-size="12"><text x="22" y="14">乙</text><text x="112" y="23">甲</text><text x="139" y="95">查询</text></g>')+'<div><b>方向越接近，余弦相似度越高</b><br>查询与甲　0.8<br>查询与乙　0.0</div></div>');
+diagram(14,flow(['基础百分位','0.8 × 70%'],['加上相似度项','0.6 × 30%'],['收藏重排分','0.74']));
+diagram(15,controller('like','前 5 名中有几段喜欢的？',0,5,3,' 段')+'<div class="pieces" id="k5" aria-hidden="true"></div><div class="edge" aria-live="polite"><b id="precision"></b><span id="recall"></span></div>');
+observe('like',n=>{el('k5').innerHTML='<i class="found"></i>'.repeat(n)+'<i></i>'.repeat(5-n);el('precision').textContent='查准率 '+n+' / 5 = '+20*n+'%';el('recall').textContent='查全率 '+n+' / 10 = '+10*n+'%'},' 段');
+
+
+</script>
+</body>
+</html>

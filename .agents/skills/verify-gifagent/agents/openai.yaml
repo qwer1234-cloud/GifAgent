@@ -1,0 +1,4 @@
+interface:
+  display_name: "验证 GifAgent"
+  short_description: "按功能验证 GifAgent 工作台、任务与导出，保存隔离测试和浏览器证据"
+  default_prompt: "使用 $verify-gifagent 复现这个问题，并验证修复前后的用户操作和数据变化。"

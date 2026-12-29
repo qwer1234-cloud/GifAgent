@@ -1,8 +1,45 @@
 # GifAgent
 
-> 本地影视 GIF 自动标注与偏好挖掘 Agent —— 基于 Ollama + FAISS + RAG 的智能片段发现系统
+GifAgent 从本地视频提取 GIF，支持人工审核、按收藏找相似片段、调整原片区间和导出合集。桌面工作台把任务、候选和反馈分开保存。当前配置用本地 Ollama 做视觉分析和文本嵌入，文本合成调用配置的 DeepSeek 接口。处理私人素材前请先确认模型服务和发送范围。
 
-## 代码状态与近期变更（2026-09-13）
+[使用手册](使用手册.md) · [架构与排查](docs/architecture.md) · [选片与评分](docs/gif-scoring.md) · [Agent 记忆](docs/agent-memory.md) · [安全打包与恢复](docs/safe-packaging.md)
+
+## 从源码开始
+
+在新检出的仓库根目录打开 PowerShell。先按[环境要求](#环境要求)准备 FFmpeg 和模型，再运行桌面程序。启动器会初始化资料库、执行桌面同步并启动任务工作线程。已有任务可能继续执行。只想检查代码时可直接跳到[按功能验证改动](#按功能验证改动)。
+
+```powershell
+uv sync --locked
+.\.venv\Scripts\python.exe -m app.ui.launcher
+```
+
+| 想做什么 | 操作 | 需要注意 |
+| --- | --- | --- |
+| 处理一个视频目录 | 队列 → Create Job → 选择目录、采样方式和导出排序 → Start | 新任务默认用 Lighthouse 并集采样和基础排序。没有准备外部权重时选「定时采样」。重试沿用原任务快照 |
+| 查看候选 | 审核 → Load Folders → Folder to Review | 当前目录按原片时间排列。按 `1`、`2`、`3`、`4` 依次对应喜欢、中立、不喜欢、收藏，`Ctrl+Z` 撤销 |
+| 检查或调整切点 | 选中候选 → 原片精调与补标 | 预览前后各 3 秒，保存和导出只取选区。可以导出 GIF、动画 WebP 或交换 LosslessCut CSV |
+| 从收藏找新片段 | 搜索 → 收藏找片段 | 依赖独立的本地 Qwen 视觉模型。检索和队列的收藏重排各自触发 |
+| 比较同片候选 | 搜索 → 选中动图 → Agent 记忆 · 同片建议 | 默认保留原前三。预览不写评分，也不改变已发布文件 |
+
+第一次接触采样、帧率或排名时，可从[小球反弹示例](docs/gifagent-learning-map.md)逐步读到实际源码，也可以在浏览器中打开[本地学习地图](docs/gifagent-learning-map.html)。
+
+## 按功能验证改动
+
+完整验收使用 Windows、Python 3.12 及以上、FFmpeg、ffprobe、Node 和可启动的浏览器。按[环境与证据说明](docs/architecture.md#改动后的验证)准备 `playwright-core`。
+
+```powershell
+uv sync --locked --group dev --group agent
+$py = '.\.venv\Scripts\python.exe'
+& $py -m scripts.verify doctor
+& $py -m scripts.verify list
+& $py -m scripts.verify check review editor
+& $py -m scripts.verify ui
+& $py -m scripts.verify full
+```
+
+`list` 查功能与源码。比如 `list search` 还会列出验收条件和测试文件。`check` 运行公共检查及指定功能测试，`ui` 用合成数据驱动工作台，`full` 运行完整离线测试、项目类型检查和浏览器验证。每次验证在 `scratch/verify_*` 留下报告。参见[环境与证据说明](docs/architecture.md#改动后的验证)。Codex 可以使用本仓库的 [`$verify-gifagent`](.agents/skills/verify-gifagent/SKILL.md)。
+
+## 偏好学习的启用范围
 
 新视频数据闭环 A 与曲线偏好学习 C 的整改代码已通过复核，状态为
 **`A/C CODE_ACCEPTED_SHADOW_DISABLED`**。这不是生产启用或模型晋升结论：
@@ -51,16 +88,9 @@ uv run python scripts/evaluate_preference.py --db <library-copy.db> --profile-ve
 
 ### 验收边界与开发入口
 
-`d40ca4ef` 的隔离提交已复现指定 17 个 A/C 回归文件 **236 passed**，
-`mypy app/services` 检查 63 个文件通过。测试证明代码契约，不证明真实媒体覆盖率、
-模型优于生产基线或 EXE 可用；真实媒体全链路、连续性 B、完整打包及安全审计仍须独立验收。
-后续提交的测试总数以重新执行结果为准，不沿用历史工作树计数。
+`scripts.verify full` 在临时副本上运行全部离线用例、配置覆盖的 mypy 检查和浏览器验收。以当次 `report.json` 的状态、源码摘要和分步结果为准。真实视频质量、保留验证集、训练晋升和打包安装各自验收。离线验证不会启动真实模型。
 
-本次仓库同步前全量回归（2026-09-13）：**2654 passed / 2 failed / 2 skipped**。
-已知失败为 `test_active_review_api.py::TestProfilePreview::test_preview_does_not_publish`
-（直接调用端点时的 `Body(None)` 默认参数）和
-`token_sprint/test_snapshot_fts_rebuild.py::TestRebuildContract::test_rebuild_without_clear_skips_when_state_complete`
-（FTS 重建/跳过契约）。本次仅同步代码与文档，不修订这两项行为，不能据此宣称全量发布门禁通过。
+处理旧库前，先在已关闭的一致副本上按问题选择[任务恢复核对](docs/inspect-task-recovery.md)、[收藏与反馈核对](docs/inspect-review-history.md)或[搜索索引核对](docs/inspect-search-index.md)。
 
 - [开发约束与模块地图](Agent.md)
 - [新视频连续性与偏好学习实施计划](docs/superpowers/plans/2026-09-06-new-video-continuity-preference-learning.md)
@@ -80,9 +110,9 @@ GifAgent 是一个运行在本地的影视片段智能管理工具。它自动�
 
 - **自动打标**：VLM（默认 `huihui_ai/qwen3-vl-abliterated:8b-instruct-q8_0`，经 Ollama）逐帧分析 → LLM（`deepseek-v4-flash`）综合生成标签，所有输出经过质量门禁校验
 - **质量门禁**：统一的 JSON 解析器 + placeholder 检测 + Pydantic 模型校验，placeholder 率从 89% 降至 <1%
-- **向量索引**：基于 nomic-embed-text 的 FAISS 语义向量库，支持文本到 GIF 的跨模态检索（8109 向量 / 9221 媒体）
+- **向量索引**：基于 nomic-embed-text 的 FAISS 语义向量库，支持文本到 GIF 的跨模态检索
 - **自适应提取**：两阶段 GIF 提取，per-frame VLM 严格评分 + 时域 clip 合并 + embedding/时域去重；库内 FAISS 检索不注入打分或合成
-- **智能采样**：7s 粗采样 → 高分区域细采样（默认最多 120 帧）→ 区域 merge + embedding/时域去重 → Quality MoE 评估全量候选 → 再按 `output_ratio` / `max_output` 截断导出
+- **智能采样**：定时网格与 Lighthouse 提案并集 → 高分区域细采样（默认最多 120 帧）→ 区域 merge + embedding/时域去重 → Quality MoE 评估全量候选 → 再按 `output_ratio` / `max_output` 截断导出
 - **断点恢复**：VLM 处理循环自动恢复、per-frame DB commit、每 50 batch 模型重启防降速
 - **Preference Memory**：候选 GIF 物化 → 人工反馈收集 → 偏好画像构建 → 重排序，含 holdout 评估门禁
 - **批量处理**：视频目录批量处理 + checkpoint 断点续跑，支持 200+ 视频无人值守处理
@@ -104,7 +134,7 @@ E:\data\originals\（8000+ GIF）
   → 导出候选 GIF（ffmpeg palette 二段式）
 ```
 
-### 当前生产约定（2026-08）
+### 新建任务的源码默认值
 
 以下默认值以源码 `configs/models.yaml` 为准，创建任务时冻结进 `task_jobs.config_json`。之后改 YAML **不会**改变已在跑或已失败待 Retry 的任务。
 
@@ -114,6 +144,7 @@ E:\data\originals\（8000+ GIF）
 | VLM `base_url` | `auto`（运行时发现 WSL 地址，禁止写死 `172.x`） |
 | LLM | `openai_compatible` / `deepseek-v4-flash`（`DEEPSEEK_API_KEY`） |
 | 打分提示 | `adaptive.score_prompt_mode: adult`；`score_schema_mode: two_tier`；模型吐整数 `0–100`，解析层除以 100 |
+| 采样与导出排序 | `sampling_mode=lighthouse_union`，`ranking_mode=base`。详见[采样环境](docs/lighthouse-ab.md#模型环境)和[收藏重排](docs/gif-scoring.md#二按我的收藏重排) |
 | 粗采样 / 细采样 | `sample_interval=7`，`refine_interval=8`，`refine_radius=8`，`max_refine_frames=120` |
 | 准入 | `worthiness_threshold=0.55`，`sex_act_threshold=0.40`，`refine_threshold=0.58` |
 | Merge | `merge_score_threshold=0.50`，`max_merge_span_s=18`，`merge_peak_threshold=0.58` |
@@ -126,9 +157,29 @@ E:\data\originals\（8000+ GIF）
 | 阶段超时 | 默认 1h；`vlm` 4h；`refine` 6h |
 | 打包入口 | `dist/GifAgentUI/GifAgentUI.exe`（API `8000` + Gradio `7861`） |
 
-每个新键在 `extract_config()` 里的默认值都复现改之前的行为。Retry **不会**改写已冻结的 `config_json`，因此历史任务继续按当时的快照跑。`vlm_score_workers` 和 `cpu_stage_workers` 依赖显存与磁盘，必须在本机量过再改，不要直接抄 16GB 机器上的数字。`clear_output_dir: true` 时基准测试要用拷贝或新目录，不要原地覆盖历史导出。
+历史快照缺少采样方式时按定时网格执行，缺少导出排序方式时按基础排序执行。Retry **不会**改写已冻结的 `config_json`，因此历史任务继续按当时的快照跑。`vlm_score_workers` 和 `cpu_stage_workers` 依赖显存与磁盘，必须在本机量过再改，不要直接抄 16GB 机器上的数字。`clear_output_dir: true` 时基准测试要用拷贝或新目录，不要原地覆盖历史导出。
 
-### 自适应流水线代码布局（2026-08-28）
+### 审核时微调、补标与按收藏找片
+
+- 在工作台的审核页选中候选，打开 **原片精调与补标**。播放器会定位到入点前 3 秒，播放到出点后 3 秒，在片头和片尾按实际时长截取。点击 **将预览范围设为选区**，即可把这段上下文一起保存或导出为 GIF / 动态 WebP。也可以只调整一侧切点，或在本地原片中补记漏选区间。原始候选边界和人工修改分别保存。
+- 编辑页支持 LosslessCut 的区间 CSV。将区间导出，在 LosslessCut 调整后导回同一部原片即可。保留标签末尾的记录编号可更新原区间。空起点按零秒处理，空终点按点标记跳过。
+- 在审核页打开 **用这条收藏找相似片段**，或从搜索页进入 **收藏找片段** 并选择一条收藏。指定新原片后，程序从片头到片尾建立本地视觉索引，返回具体时间和相似度。可以预览、微调，或选最多 5 个命中送入现有质量检查。首次检索会建索引，之后搜索同一版本原片可以复用。
+- 检索使用本地 Qwen3-VL-Embedding-2B，与收藏重排共用外部模型环境。Windows 默认读取 WSL 中的模型。模型路径和解释器配置见[收藏重排说明](docs/gif-scoring.md#二按我的收藏重排)。
+
+### 正式任务的粗采样方式
+
+在工作台的「队列 → Create Job → 采样方式」选择所需模式，再按 **Start** 创建任务。
+
+- **定时采样**按 `sample_interval` 生成全片的定时粗采样点。采样方式缺省或记录为 `fixed` 的历史任务也走这个模式。
+- **定时采样 + Lighthouse（取并集）**（默认）从定时网格取最多 24 个基础点，再分别补最多 6 个定时点和 6 个 Lighthouse 提案中点。相同粗采样点只评分一次，每部视频最多 36 个，后续细采样另计。两组独立确定窗口，起止时间相同的只留一份，部分重叠的可以一起进入正式质量筛选、排名和导出。运行前需准备 Lighthouse 环境和权重。[Lighthouse 安装说明](docs/lighthouse-ab.md#模型环境)
+
+调用 `POST /api/tasks/jobs` 时，可在 `config_json` 中传入 `{"adaptive":{"sampling_mode":"timed"}}` 选择定时采样。创建后，该值随 `adaptive` 写入任务快照，worker 和 Retry 都读取该快照。Direct 命令从 `--config` 指定的 YAML 读取同一个 `adaptive.sampling_mode` 键。
+
+Lighthouse 默认使用 CPU。若要启用 CUDA，可以在启动任务的进程中设置 `LIGHTHOUSE_DEVICE=cuda`。正式流水线默认复用同一原片的导出哈希和时长，OpenCV 只取采样位置的像素。FFmpeg 在目标位置附近定向抽帧，按原序号交给质量评估，无法核实帧序号时回退到完整窗口抽帧。[Lighthouse 设备设置](docs/lighthouse-ab.md#模型环境)
+
+已有同片、同模式的基线时，可用 `python -m app.quality_lab.verify_outputs --help` 查看逐片验收命令。输入两次任务的数据库、任务标识和固定的基线哈希，指定独立的输出目录。命令核对媒体、书签、原始结果 JSON、发布顺序、排名、摘要与有序标签。任一项有差异即复制整部基线。每片的 `exports` 存放最终文件，`index.json` 提供相对文件名和摘要，`receipt.json` 记录采用的版本和差异。核验逻辑见[逐片输出比较](app/quality_lab/verify_outputs.py)。
+
+### 自适应流水线代码布局
 
 实现位于 `app/pipeline/`。`scripts/test_video_adaptive.py` 只剩约 180 行 **facade**（再导出历史符号），打包 EXE 仍通过 `GifAgentUI.exe --run-script` 调用该脚本。测试必须 monkeypatch **实现模块**（`app.pipeline.direct`、`app.pipeline.stages.*`）；改 facade 上的名字不会生效。
 
@@ -159,7 +210,9 @@ Ollama 侧与 `vlm_score_workers` 对齐：在 WSL 里设置 `OLLAMA_NUM_PARALLE
 |------|------|------|
 | Python | 3.11+ | uv 自动管理 |
 | uv | 最新版 | `powershell -c "irm https://astral.sh/uv/install.ps1 \| iex"` |
-| ffmpeg | 任意版本 | PATH 中可用 |
+| FFmpeg 与 ffprobe | PATH 中可用 | 兼容预览和浏览器测试需要 libx264 编码器 |
+| Lighthouse | 并集采样需要单独部署 | 仅安装 Python 主环境时，可先选择定时采样 |
+| 文本合成 | 默认读取 `DEEPSEEK_API_KEY` | 通过进程环境配置密钥，避免写进 YAML |
 | Ollama | 最新版 | 推荐 WSL distro `Ubuntu-20.04`，Windows 经 WSL IP 访问 `11434` |
 | GPU | 16GB VRAM（已验证） | 8B Q8 约 9.2GB；LLM 文本合成走云端 `deepseek-v4-flash` |
 
@@ -178,10 +231,10 @@ git clone https://github.com/qwer1234-cloud/GifAgent.git
 cd GifAgent
 
 # 一键安装（自动下载 Python 3.11+，创建隔离 venv，安装依赖）
-uv sync
+uv sync --locked
 
-# 验证
-uv run python -c "from app.main import app; print('OK')"
+# 验证模块导入
+.venv/Scripts/python.exe -c "from app.main import app; print('OK')"
 ```
 
 ### 配置
@@ -225,6 +278,8 @@ preference_memory:
   enabled: false                      # 偏好记忆功能开关
 
 adaptive:
+  sampling_mode: lighthouse_union      # 只用定时网格可设为 timed
+  ranking_mode: base                  # 可选 favorite_similarity
   score_prompt_mode: adult            # default = 影视向；adult = 成人向中性 GIF 潜力（写入任务快照）
   score_schema_mode: two_tier
   worthiness_threshold: 0.55
@@ -247,6 +302,8 @@ paths:
 ---
 
 ## 使用流程
+
+以下按原媒体库处理、视频提取和维护操作分列。仅从新视频提取时，可直接使用桌面队列或运行自适应提取。原媒体库建索引和历史数据重置都不是新建任务的前置步骤。
 
 ### 第一步：媒体入库 + 去重
 
@@ -286,9 +343,11 @@ uv run python scripts/inherit_and_index.py
 
 ### 第三步：自适应 GIF 提取
 
+单视频入口需要显式提供 `--video`。没有输入视频时会停止并提示缺少参数。批量脚本使用 `--dir` 指定目录。
+
 ```bash
-# 单视频处理（CLI facade → app/pipeline）：7s 粗采样 → VLM 评分 → 细采样 → 区域 merge → 去重导出
-uv run python scripts/test_video_adaptive.py --video <path/to/video.mp4>
+# 单视频处理（CLI facade → app/pipeline）：按配置粗采样 → VLM 评分 → 细采样 → 区域 merge → 去重导出
+uv run python scripts/test_video_adaptive.py --video "D:/Videos/example.mp4"
 
 # 批量处理（带 checkpoint 断点续跑）
 uv run python scripts/test_video_batch.py --dir "C:/path/to/videos" --limit 5
@@ -298,9 +357,10 @@ uv run python scripts/test_video_batch.py --dir "C:/path/to/videos"
 ```
 
 输出：
-- `data/exports/adaptive_test/{video_name}/`：每个视频的候选 GIF 片段（区域 merge，主配置默认 `max_merge_span_s=18`）
-- `data/exports/adaptive_test/{video_name}/Sample/`：9 宫格缩略图（`{video_name}_grid.jpg`）+ 9 张独立帧图（`{video_name}_sample_*.jpg`）
-- GIF 命名格式：`{video_name}@@@{seq}_{start_ms}ms-{end_ms}ms.gif`（旧的秒格式仅用于兼容读取）
+- 目录批处理输出到 `data/exports/adaptive_test/{所选根目录名}/{相对子目录}/{video_name}/`，保留递归目录层级；任务引擎与旧批处理脚本使用同一规则。
+- `Sample/`：直接运行视频导出时生成的 9 宫格缩略图（`{video_name}_grid.jpg`）+ 9 张独立帧图（`{video_name}_sample_*.jpg`）。
+- GIF 命名格式：`{video_name}@@@{seq}_{start_ms}ms-{end_ms}ms.gif`。`seq` 在评分筛选后按实际截取开始、结束时间分配并补零，文件名升序即单个视频内的时间顺序；结果数据另存评分 `rank` 和时间 `export_sequence`。旧的秒格式继续兼容读取。
+- 已有导出保留原路径和名称；审核列表可直接按时间排序。单视频调用未提供源根目录时保持原有输出路径。
 - `data/batch_checkpoint.json`：批量处理断点文件（含视频指纹，用于跨文件名去重）
 
 **视频去重**：批量处理时自动计算每个视频的内容指纹（时长 + 5 个关键帧 pHash）。如果新视频与已处理视频指纹匹配（Hamming distance ≤ 5），自动跳过并记录 `duplicate_of`。抗重编码、换容器、改名，不抗裁剪/水印。
@@ -327,7 +387,7 @@ uv run python scripts/import_adaptive_candidates.py
 uv run python scripts/import_adaptive_candidates.py --export-dir data/exports/adaptive_test
 ```
 
-### 第六步：质量数据重置
+### 可选维护操作 · 质量数据重置
 
 ```bash
 # 预览（安全，不修改任何数据）
@@ -337,75 +397,30 @@ uv run python scripts/reset_derived_quality_data.py --dry-run
 uv run python scripts/reset_derived_quality_data.py --apply
 ```
 
-### 启动服务
+### 单独启动服务
 
-```bash
-# FastAPI 服务
-uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+日常使用请从[桌面启动器](#从源码开始)进入。调试时可以单独启动后端与工作台。两个命令分别在不同终端运行。后端本身不消费提取队列。
 
-# Gradio 审核界面（port 7860，原始 GIF 审核）
-uv run python app/ui/review.py
-
-# Gradio 候选审核界面（port 7861，候选 GIF 评分 + 批量控制面板）
-uv run python app/ui/candidate_review.py
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m app.ui.candidate_review
 ```
 
-### Candidate review performance fix (2026-07-04)
+### 候选审核与撤销
 
-- `GET /api/candidates` now supports server-side pagination and filtering:
-  `status`, `limit`, `offset`, and optional exact `folder`. The default status
-  is `candidate`.
-- When `folder` is set, the complete filtered candidate set is ordered by
-  descending GIF file modification time (newest first), with equal-mtime ties
-  broken by case-insensitive artifact path then candidate ID, before
-  pagination. Calls without `folder` keep `candidate_gifs.created_at DESC`.
-- `GET /api/candidates/folders` discovers recursive candidate folders below a
-  selected root directory and returns per-folder counts/status counts. It also
-  includes folders that contain `.gif` files not yet materialized into
-  `candidate_gifs`; these are shown as new candidates.
-- The Review tab no longer loads candidates at page open. Choose a data root,
-  click `Load Folders`, then choose the specific folder to review from the
-  recursive folder list.
-- When a folder contains GIF files but no `candidate_gifs` rows yet, selecting
-  that exact folder materializes only that folder's direct GIF files on demand.
-- The candidate review UI loads only one small page at a time (`PAGE_SIZE=12`)
-  instead of pulling every candidate GIF on each refresh.
-- Gallery cells use cached static thumbnails in `data/thumbs/candidates/`.
-  The full animated GIF is loaded only for the currently selected candidate.
-- Selection is bound to the current page state, so `Like` / `Dislike` is sent
-  to the exact candidate the user clicked, even after filtering or paging.
-- Candidate display and feedback now validate that the GIF file still exists at
-  the original `artifact_path`; moved or missing files return a path-integrity
-  error instead of silently reviewing stale data.
-- Load Folders (`GET /api/candidates/folders`) only scans the selected root
-  (SQL path prefix + `*.gif` walk), with a 60s UI timeout. If every GIF under
-  that root is already rated/favorited, the dropdown still lists the folder so
-  you can re-review via the status filter (`all` / `liked` / `favorited`).
-- The Windows GUI bundle is `dist/GifAgentUI/GifAgentUI.exe`. Rebuild in-place
-  with Git Bash, not WSL bash:
+1. 在审核页填写根目录，点击 **Load Folders**。目录扫描识别 GIF 和 WebP。只在选中具体目录时导入该层尚未入库的文件。目录加载失败时保留上一次可用选择。
+2. 工作台按当前筛选读取整层候选。画廊使用静态缩略图，选中后查看动画。当前目录内先按原片起点、终点排序，再按忽略大小写的路径和候选 ID 确定同分顺序。文件修改时间和评分名次不参与此顺序。
+3. 默认筛选为 `candidate`。反馈成功后自动前进。超时后重试同一操作，有效回执会防止重复记分。撤销后可重新查看先前候选。需要复查已评内容时，切换到 `all`、`liked` 或 `favorited`。
+4. API 仍支持分页。`GET /api/candidates` 默认 `limit=24`、`offset=0`，只有指定 `folder` 且 `offset=0` 才能用 `limit=0` 读取整层。省略目录时按创建时间倒序返回。
 
-```bash
-"C:\Program Files\Git\bin\bash.exe" scripts/rebuild_exe.sh
-```
+发布、入库和审核可见性各有独立状态。出现文件却找不到候选时，请按[数据归属和排查入口](docs/architecture.md#从现象找到入口)逐项检查。安装版更新见[安全打包](docs/safe-packaging.md)。
 
-The script preserves `dist/GifAgentUI/data/` and writable
-`dist/GifAgentUI/configs/models.yaml`. Frozen startup reclaims port 8000 only
-from leftover `GifAgentUI.exe` processes; it never kills a foreign holder
-(for example Afterlow on 8000). WSL `sleep infinity` keepers whose CWD is
-`dist/GifAgentUI` can block `rm -rf` during rebuild — stop those keepers
-first (this also drops the WSL VM / Ollama). Do not replace only
-`GifAgentUI.exe`; ship the matching `_internal/` tree. Smoke-test at least
-one real queued video through `discover`/`sample`. After rebuild, the
-writable `configs/models.yaml` is the pre-rebuild copy (Settings edits are
-kept). To pick up repo defaults (8B Q8, `sex_act_threshold: 0.40`), copy
-`configs/models.yaml` over `dist/GifAgentUI/configs/models.yaml`.
-
-### Adaptive duplicate reduction tuning (2026-07-05 / 2026-07-25)
+### Adaptive duplicate reduction tuning
 
 - Adaptive export now clears generated artifacts in the target video output
   folder before reprocessing, preventing stale GIFs from earlier runs from
   mixing with the new run.
-- Current production defaults (`configs/models.yaml`, 2026-08):
+- Source defaults (`configs/models.yaml`):
   `sample_interval=7`, `worthiness_threshold=0.55`, `sex_act_threshold=0.40`,
   `refine_threshold=0.58`, `refine_interval=8`, `refine_radius=8`,
   `max_refine_frames=120`, `max_merge_span_s=18`, `merge_peak_threshold=0.58`,
@@ -483,9 +498,18 @@ uv run pytest -q tests/test_config_help_annotations.py tests/test_adaptive_confi
 | GET | `/api/review/next` | 获取下一条待审核媒体 |
 | GET | `/api/review/{id}` | 获取指定媒体审核数据 |
 | POST | `/api/feedback` | 提交人工反馈（like/dislike/neutral） |
-| GET | `/api/candidates/folders` | 只扫描所选 `root` 下的候选行与 `.gif`；返回数量、缺失数、未物化数和状态计数 |
+| GET | `/api/candidates/folders` | 只扫描所选 `root` 下的候选行与 GIF、WebP；返回数量、缺失数、未物化数和状态计数 |
 | GET | `/api/candidates` | 分页列出候选 GIF，支持 `status` / `limit` / `offset` / `folder`，返回状态计数 |
-| POST | `/api/candidates/{candidate_id}/feedback` | 提交候选 GIF 评分（like/neutral/dislike/skip） |
+| POST | `/api/candidates/{candidate_id}/feedback` | 提交候选评分（like/neutral/dislike/skip/quality_reject） |
+| POST | `/api/candidates/{candidate_id}/favorite` | 收藏选中的候选 |
+| POST | `/api/candidates/undo-last` | 请求撤销最近的反馈 |
+| GET | `/api/workbench/candidates/{candidate_id}/timeline` | 查看该候选对应的原片时间线 |
+| GET | `/api/workbench/candidates/{candidate_id}/agent-memory` | 预览同源候选的建议顺序 |
+| GET | `/clip-editor` | 原片精调与补标页面 |
+| POST | `/api/clip-edits/open` | 按候选或本地路径打开原片 |
+| POST | `/api/clip-edits/sources/{source_id}/segments` | 新增或更新区间记录 |
+| POST | `/api/clip-edits/sources/{source_id}/export` | 导出当前选区 |
+| GET | `/favorite-search` | 从收藏检索新原片 |
 | GET | `/api/preference/profiles` | 获取偏好画像列表及当前生效版本 |
 | POST | `/api/preference/profiles/build` | 构建新的偏好画像 |
 | POST | `/api/preference/profiles/{version}/publish` | 发布指定版本的偏好画像 |
@@ -498,15 +522,36 @@ uv run pytest -q tests/test_config_help_annotations.py tests/test_adaptive_confi
 | GET | `/api/tasks/events` | (Phase 1) 按事件 ID 增量读取任务事件 |
 | GET | `/api/tasks/attention` | (Phase 1) 列出需要人工关注的任务 |
 
-### 任务级 LangChain 工具（2026-11-14，可选依赖）
+### Agent 记忆与同片建议
 
-任务引擎暴露三个可被 LangChain 直接调用的任务工具（完整 Agent 留后续阶段）：
+在源码工作台的“搜索”页选中一张动图，展开“Agent 记忆 · 同片建议”，点击“预览记忆排序”。默认保留原前三的顺序，其他待审片段可依据不同原片的历史评分重排。可逐条查看运动、剪辑、文本倾向和历史依据。预览不会写回评分或更改导出结果。
+
+宿主向 `build_task_tools` 传入 `memory=AgentMemory(...)` 后，可跨会话找回和遗忘任务。显式提供候选授权后还可以调用 `recall_preferences`。参见[接入、授权和动作索引](docs/agent-memory.md)。
+
+### LangChain 采集和片段导出工具（可选依赖）
+
+`build_task_tools` 默认注册三个任务级工具和一个片段导出工具。
 
 | 工具 | 作用 |
 |------|------|
 | `start_collection` | 通过宿主登记的 `scope_id` 提交采集作业，幂等返回已持久化 `job_id`/`operation_id` |
 | `get_job_status` | 查询执行状态、阶段统计、初始化错误与进度（`job_initialized` 仅来自严格初始化 complete） |
 | `get_job_results` | 查询正式发布的 GIF 结果元数据（快照校验、完整性、媒体可用性），媒体删除后仍可查询 |
+| `extract_clip` | 从已登记的视频按起止秒数同步导出 GIF 或动态 WebP，单独调用即可 |
+
+例如，宿主已在 `episodes` 范围登记 `S02/E01.mkv` 并提供可写上下文时：
+
+```python
+tools_by_name = {tool.name: tool for tool in build_task_tools(connection_factory, context_provider)}
+result = tools_by_name["extract_clip"].invoke({
+    "scope_id": "episodes", "video": "S02/E01.mkv",
+    "start_s": 298.48, "end_s": 302.48, "format": "webp", "quality": 80,
+})
+```
+
+`video` 是相对于登记目录的路径。省略格式和质量时导出质量 80 的动态 WebP。显式指定 `format="gif"` 可导出 GIF。
+帧率、宽度和最大时长取自该范围的配置。成功时从 `data.file_path` 取得成品，
+文件保存在该范围导出目录的 `clips/` 下。单次提取不创建采集任务。
 
 使用方式：
 
@@ -583,10 +628,11 @@ tools = build_task_tools(
 ```
 GifAgent/
 ├── app/
-│   ├── main.py                       # FastAPI 应用（35+ 个端点）
+│   ├── main.py                       # FastAPI 生命周期和路由装配
 │   ├── config.py                     # YAML 配置加载；`swap_config_override()` 供 in-process stage 还原
 │   ├── db.py                         # SQLite 连接 + 迁移 + Checkpoint
 │   ├── routers/
+│   │   ├── media.py                  # 原媒体库、标注、进度和审核 API
 │   │   ├── candidates.py             # 候选 GIF API（list + feedback）
 │   │   ├── preference.py             # 偏好画像 API（build + publish + evaluate）
 │   │   ├── tasks.py                  # 任务引擎命令/状态 API（7 个端点）
@@ -615,6 +661,10 @@ GifAgent/
 │   │   ├── candidates.py             # 候选 GIF 物化服务
 │   │   ├── preference_schema.py      # Preference Memory 数据库 DDL
 │   │   ├── preference_events.py      # 反馈事件记录服务
+│   │   ├── active_review.py          # 审核队列和评分解释读取
+│   │   ├── scoring_events.py         # 读取用于画像的有效反馈
+│   │   ├── favorite_records.py       # 同一事务内的收藏记录操作
+│   │   ├── curve_model.py            # 曲线模型校验、加载和评分
 │   │   ├── preference_memory.py      # 偏好画像构建 + 发布；`list_builds()` 承接 GET /profiles SQL
 │   │   ├── preference_types.py       # 偏好系统类型定义
 │   │   ├── preference_evaluation.py  # Holdout 评估服务
@@ -630,7 +680,8 @@ GifAgent/
 │   │   ├── export_gif.py             # 导出窗口、palette、fps 警告
 │   │   ├── quality_bridge.py         # Quality MoE 胶水
 │   │   ├── timing.py                 # stage timing collector
-│   │   ├── stage_io.py               # run_stage_mode、manifest I/O、dispatch
+│   │   ├── stage_io.py               # 阶段入口、上下文恢复和分发
+│   │   ├── stage_manifests.py        # 阶段清单读写和上游产物校验
 │   │   ├── stages/                   # discover/sample/vlm/refine/synthesize/rank_dedup/gif_clip/materialize
 │   │   ├── direct.py                 # run_pipeline / run_direct_mode
 │   │   └── cli.py                    # parse_cli_args / main
@@ -643,12 +694,14 @@ GifAgent/
 │   │   ├── metrics.py                # NumPy 质量指标（4 种）
 │   │   ├── calibration.py            # VLM 分数校准（PAV 等渗回归）
 │   │   ├── ab_review.py              # 盲测 A/B 评审服务
+│   │   ├── favorite_verdict.py       # 收藏相似度盲评协议和判定
 │   │   └── promotion.py             # 冠军配置晋级/回滚
 │   ├── task_engine/                  # Phase 1: 可靠任务引擎
 │   │   ├── __init__.py               # 公共导出
 │   │   ├── models.py                 # 数据类
 │   │   ├── schema.py                 # DDL + 迁移
 │   │   ├── repository.py             # TaskRepository CRUD
+│   │   ├── business_config.py        # 任务与实验共用的配置合并、归一化和哈希
 │   │   ├── fingerprints.py           # SHA-256 / 哈希工具
 │   │   ├── artifacts/                # 制品包：identity / store / kinds / resolve / manifests / quality_schema
 │   │   ├── legacy_import.py          # 旧版状态导入
@@ -661,7 +714,9 @@ GifAgent/
 │       ├── review.py                 # Gradio 原始 GIF 审核界面（port 7860）
 │       ├── candidate_review.py       # 候选审核入口（显式再导出；无 __getattr__ 魔术）
 │       ├── legacy_candidate_review.py# 旧批量队列 UI（测试锁 legacy 分支）
-│       └── quality_lab_tab.py        # 质量实验室标签页（盲测 A/B、晋级、回滚）
+│       ├── review_display.py         # 新旧审核页共享的显示和选择规则
+│       ├── batch_process.py          # 批处理命令行识别
+│       └── tabs/                     # 工作台各标签页，实验室位于 lab.py
 ├── configs/
 │   └── models.yaml                   # 主配置：模型、路径、阈值、偏好开关、任务引擎
 ├── scripts/
@@ -782,13 +837,7 @@ uv run python scripts/preference_memory.py status --json
 
 ### 运行测试
 
-```bash
-uv run pytest tests/ -v
-# 查看当前数量：uv run pytest tests/ --collect-only -q
-# Covers: JSON 解析、placeholder 检测、emotional_core 归一化、
-# FAISS manifest 验证、reset 安全性、候选物化、反馈事件、偏好画像、Holdout 评估、重排序、
-# 质量实验室 API、盲测 A/B、晋级/回滚
-```
+使用[功能索引与隔离验证](#按功能验证改动)。单项调试可运行 `python -m scripts.verify check queue delivery`。验收时以完整回归的实际范围、失败与跳过数为准。
 
 ---
 
@@ -880,7 +929,7 @@ uv run python scripts/preference_memory.py build
 
 # Backfill candidate vectors required by profile builds.
 # Default scope is effective like/dislike feedback targets.
-uv run python scripts/backfill_candidate_vectors.py --db dist/GifAgentUI/data/library.db
+uv run python scripts/backfill_candidate_vectors.py --db "D:/offline-copy/library.db"
 ```
 
 The backfill embeds missing rows in batches of 32 (`batch_size=32`), commits
@@ -1010,8 +1059,7 @@ materialize so packaged publishes are not rejected solely for skipped hashing.
 
 The full production-path release gate covers success, VLM outage, invalid VLM
 payload, valid zero-clip execution, and the persistent serial folder queue. The
-2026-08-28 working tree collects **1733** tests (`uv run pytest --collect-only -q`).
-Re-run `uv run pytest -q` before a release.
+Run `python -m scripts.verify full` on the intended source tree. See [packaging and recovery](docs/safe-packaging.md) for the separate release workflow.
 
 ### Packaged Startup Fix (2026-07-23)
 
@@ -1057,8 +1105,8 @@ uv run python scripts/import_legacy_task_state.py \
     --checkpoint data/batch_checkpoint.json \
     --db data/task_state.db
 
-# Generate version manifest for packaged builds
-uv run python scripts/write_version_manifest.py --dist dist/GifAgentUI
+# Inspect packaging prerequisites without installing
+uv run --no-sync --group agent python scripts/package_exe.py --check
 
 # Smoke test the task engine (requires temp dir, rejects production data)
 uv run python scripts/smoke_task_engine.py --data-dir /tmp/smoke-test
@@ -1405,8 +1453,8 @@ app/services/
 | Tab | Module | Purpose |
 |-----|--------|---------|
 | 今日 (Today) | `tabs/today.py` | Attention inbox: task failures, migration conflicts, profile publishes, high-value reviews, champion promotions |
-| 队列 (Queue) | `tabs/control.py` | Task engine job control: start/pause/resume/cancel batch processing |
-| 审核 (Review) | `tabs/review.py` | Candidate GIF review: paginated gallery, like/dislike/skip/favorite/quality_reject feedback |
+| 队列 (Queue) | `tabs/control.py` | Create jobs, inspect events, request cancellation and retry failed jobs |
+| 审核 (Review) | `tabs/review.py` | Review a complete filtered folder, rate, favorite, undo and refine cuts |
 | 搜索 (Search) | `tabs/search.py` | Semantic + filtered search: full-text, tags, folder, duration, status, date ranges |
 | 合集 (Collections) | `tabs/collections.py` | Smart collections: generate, refresh, freeze, export (JSON manifest + PBF) |
 | 实验室 (Lab) | `tabs/lab.py` | Quality Lab: benchmark runs, blind A/B, champion promotion/rollback |
@@ -1507,7 +1555,7 @@ items = list_attention_items(task_repo=repo, library_conn=lib, quality_conn=qual
 | Method | Path | Purpose |
 |--------|------|---------|
 | POST | `/api/workbench/search` | Search candidates (text, tags, folder, duration, status, dates) |
-| GET | `/api/workbench/timeline` | Load timeline window (scenes + candidates + generated GIFs) |
+| GET | `/api/workbench/videos/{video_id}/timeline` | Load timeline window (scenes + candidates + generated GIFs) |
 | GET | `/api/workbench/attention` | Attention inbox items |
 | POST | `/api/workbench/relinks/scan` | Scan for media relink opportunities |
 | POST | `/api/workbench/relinks/apply` | Apply a relink proposal |
@@ -1638,3 +1686,8 @@ All sync tests use temporary directories and temporary SQLite databases.
 ## Links
 
 - GitHub: [https://github.com/qwer1234-cloud/GifAgent](https://github.com/qwer1234-cloud/GifAgent)
+## 安全打包入口
+
+以后统一执行 `uv run --no-sync --group agent python scripts/package_exe.py`。
+先用 `--check` 只读预检；正式运行只备份成品目录和收藏目录中的 GIF，逐份校验副本后隔离构建、测试并安装，保留可回滚的旧程序。
+详见[安全打包与恢复说明](docs/safe-packaging.md)。

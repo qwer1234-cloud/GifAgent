@@ -1,5 +1,21 @@
 # Agent.md — GifAgent Project Reference
 
+For current verification, see [AGENTS.md](AGENTS.md) and [verify-gifagent](.agents/skills/verify-gifagent/SKILL.md).
+Run `python -m scripts.verify list` from the project environment for the feature map.
+Use `check <feature>` for focused tests, `ui` for the isolated browser, or `full` for all three checks including mypy.
+Evidence in `scratch/verify_*/report.json` is tied to a working-tree content digest.
+
+## Packaging entrance (2026-11-15)
+
+All future packaging must use `uv run --no-sync --group agent python scripts/package_exe.py`.
+Use `--check` for read-only preflight; see [safe packaging](docs/safe-packaging.md).
+Do not delete `dist/GifAgentUI`, invoke PyInstaller directly for production replacement,
+skip the exported-GIF backup, or run smoke against production data. The CLI verifies each GIF copy once.
+Release must not inventory or compare production databases, task work, or other runtime data. The CLI owns
+isolated build/smoke, journaled program replacement and recovery. Keep `.packaging/`
+backups and transaction records; never auto-clean them. Existing uncommitted source
+is recorded by hashes and must not be reset merely to package it.
+
 > Quick-reference for AI agents working on this codebase. Read this first.
 
 ## Current acceptance and working rules (2026-09-13)
@@ -69,17 +85,11 @@ different evidence set; rerun and record its actual failures, never label an
 unverified count as clean-commit evidence. Tests use temporary data;
 `tests/conftest.py` disables pipeline ingest unless a test explicitly opts in.
 
-Repository-sync baseline (2026-09-13): 2654 passed / 2 failed / 2 skipped.
-Known failures: `test_active_review_api.py::TestProfilePreview::test_preview_does_not_publish`
-(direct invocation receives FastAPI `Body(None)`) and
-`token_sprint/test_snapshot_fts_rebuild.py::TestRebuildContract::test_rebuild_without_clear_skips_when_state_complete`
-(FTS rebuild/skip contract). This documentation sync does not fix either;
-repository publication is not a green full-suite release gate.
-
-Before release run `uv run pytest tests/ -q`, `uv run mypy app/services`, and
-`git diff --check`. True-media coverage, the final holdout qualification, complete
-PyInstaller smoke and security audit are separate gates, not implied by unit tests.
-Do not activate production switches or mutate historical labels while documenting.
+For a new checkout, follow the [verification setup](docs/architecture.md#改动后的验证).
+Run `python -m scripts.verify full` and `git diff --check` before integration.
+Read the current report for test counts, browser results, mypy and source integrity.
+The preview default and FTS rebuild tests have no release exceptions.
+Real media, holdout qualification, PyInstaller smoke and deployment each require separate evidence.
 
 Keep code, tests and reviewed plans/reports in Git. Runtime `data/`, `app/data/`,
 `scratch/`, model environments, generated audit logs and build output stay local.
@@ -295,33 +305,23 @@ uv run python scripts/test_video_adaptive.py --video <path>
 uv run python scripts/test_video_batch.py --dir "<video_dir>" --extensions ".ts,.mp4,.mkv"
 ```
 
-Output structure: `data/exports/adaptive_test/{input_folder_name}/{video_name}/`
+Output structure: `data/exports/adaptive_test/{input_folder_name}/{relative_subdirs}/{video_name}/`
 contains GIFs named `{video_name}@@@{seq}_{start_ms}ms-{end_ms}ms.gif` and a
 PotPlayer bookmark file named `{video_name}.pbf`.
 
 ### Packaged GUI
 
-```bash
-"C:\Program Files\Git\bin\bash.exe" scripts/rebuild_exe.sh
-```
-
-Output: `dist/GifAgentUI/GifAgentUI.exe`. Stop a running packaged GUI first
-(it holds `dist/GifAgentUI/data/library.db` and port 8000). Use Git Bash, not
-WSL bash. The script preserves `dist/GifAgentUI/data/` and writable
-`dist/GifAgentUI/configs/`. Frozen startup (`app/ui/local_port.py`) reclaims
-port 8000 only from leftover `GifAgentUI.exe`; never kill a foreign listener
-such as Afterlow. WSL `sleep infinity` keepers whose CWD is `dist/GifAgentUI`
-block `rm -rf` during rebuild and should be killed first (this also drops
-Ollama). Never replace only the EXE: release the matching `_internal/` tree.
-A full historical queue rerun is optional; prefer a small smoke test that
-reaches at least `discover`/`sample`. UI/API startup does not exercise the
-bundled stage-script import closure.
-
-Writable `dist/GifAgentUI/configs/models.yaml` is restored on rebuild and
-**does not** pick up source YAML defaults automatically. The launcher copies
-the bundled yaml only when the writable file is missing.
+Use the [packaging procedure](docs/safe-packaging.md). The PowerShell preflight is
+`uv run --no-sync --group agent python scripts/package_exe.py --check`.
+The release command protects exported GIFs, stages a matched program tree,
+runs isolated checks and records recovery state. It preserves existing writable
+settings. A source update alone does not update the desktop installation.
 
 ### Services
+
+`python -m app.ui.launcher` starts the desktop, API, task worker and workbench.
+The commands below start individual components for debugging.
+
 ```bash
 # FastAPI (port 8000)
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
@@ -335,10 +335,13 @@ uv run python app/ui/review.py
 
 ## Architecture Overview
 
+See [the architecture guide](docs/architecture.md) for entry points, data ownership, and regression checks.
+
 ```
 app/
-├── main.py                    # FastAPI app (35+ endpoints)
+├── main.py                    # FastAPI composition and lifespan
 ├── routers/
+│   ├── media.py               # Original library endpoints and scheduler
 │   ├── candidates.py          # GET /api/candidates/folders, GET /api/candidates, POST /api/candidates/{id}/feedback
 │   ├── preference.py          # profile build/publish/evaluate endpoints
 │   ├── tasks.py               # Task engine command/status API (7 endpoints)
@@ -349,6 +352,10 @@ app/
 │   ├── quality.py             # Placeholder detection + Pydantic validation
 │   ├── video_fingerprint.py   # Duration + keyframe pHash dedup (pre-processing)
 │   ├── preference_*.py        # Preference Memory subsystem (6 tables)
+│   ├── active_review.py       # Read the queue and score explanations
+│   ├── scoring_events.py      # Effective scoring feedback
+│   ├── favorite_records.py    # Favorite records inside the caller's transaction
+│   ├── curve_model.py         # Model loading and scoring shared with qualification
 │   ├── reranker.py            # Score-gated preference reranker
 │   ├── vector_math.py         # blob_to_vector; k=1 centroids keep raw weighted-average bytes
 │   ├── provenance.py          # Provenance dataclass (git commit, config hash, model versions)
@@ -364,19 +371,23 @@ app/
 │   ├── export_gif.py          # export windows, palette filters, fps warning
 │   ├── quality_bridge.py      # Quality MoE boundary glue (calls app.quality_moe.*)
 │   ├── timing.py              # stage timing collector
-│   ├── stage_io.py            # manifest I/O, run_stage_mode (config restore in finally), dispatch
+│   ├── stage_io.py            # run_stage_mode (config restore in finally), dispatch
+│   ├── stage_manifests.py     # Manifest I/O and upstream artifact validation
 │   ├── stages/                # eight handlers: discover sample vlm refine synthesize rank_dedup gif_clip materialize
 │   ├── direct.py              # run_pipeline / run_direct_mode (same _stage_* in-process)
 │   └── cli.py                 # parse_cli_args / main
 ├── task_engine/               # Phase 1: Reliable task processing engine (see below)
+│   ├── business_config.py     # Shared config merge, normalization and hash
+│   └── fingerprints.py        # File hashing and cache identities
 ├── ui/
 │   ├── launcher.py            # Packaged entry (API 8000 + Gradio 7861 + worker)
 │   ├── local_port.py          # Reclaim leftover GifAgentUI.exe; Gradio bind-probes 7861–7870
 │   ├── candidate_review.py    # Gradio UI entry (explicit re-exports only; no __getattr__)
 │   ├── legacy_candidate_review.py  # Legacy batch-queue UI (test lock)
 │   ├── review.py              # Gradio UI: original GIF review (port 7860)
-│   ├── control_tab.py         # Control tab (now API-backed; legacy mode via GIFAGENT_LEGACY_QUEUE_UI=1)
-│   └── quality_lab_tab.py     # Quality Lab tab (blind A/B, promotion, history)
+│   ├── review_display.py      # Shared choices and formatting for both review UIs
+│   ├── batch_process.py       # Batch process identification
+│   └── tabs/                  # Workbench tabs including control.py and lab.py
 scripts/
 ├── task_worker.py             # Single-writer worker process (task engine consumer)
 ├── import_legacy_task_state.py# Import legacy batch queue/checkpoint state
@@ -441,7 +452,7 @@ after every clip reaches a terminal state. Partial output uses
 Materialize accepts `source_file_sha256` sentinels `not_checked` / `unavailable`.
 
 Release gate: compileall, the complete pytest suite, and `git diff --check`.
-The 2026-08-28 working tree collects **1733** tests (`uv run pytest --collect-only -q`). Tests must use temporary data
+Tests must use temporary data
 and must not mutate historical databases, exports, labels, checkpoints, or
 writable configuration.
 
@@ -863,35 +874,13 @@ uv run python scripts/smoke_active_preference.py
 
 Verifies: candidate seeding, all 6 feedback ratings, profile build and publish, source-grouped evaluation, reranker explanations, and rollback. Runs entirely in an in-memory SQLite database.
 
-### Candidate Review UI (2026-07-04)
+### Candidate Review UI
 
-- `GET /api/candidates` is paginated and filtered server-side. Defaults:
-  `status=candidate`, `limit=24`, `offset=0`; callers can use `status=all`
-  and pass `folder` for exact-folder review.
-- With `folder` set, the complete filtered folder set is ordered by descending
-  GIF file mtime (newest first), with equal-mtime ties broken by
-  case-insensitive artifact path then candidate ID, before `offset`/`limit`.
-  Without `folder`, ordering stays `candidate_gifs.created_at DESC`.
-- `GET /api/candidates/folders` only queries/walks the selected `root`
-  (SQL `artifact_path` prefix + `*.gif` glob). The Review UI timeout is 60s.
-  Folders with no remaining `candidate` status (everything liked/disliked/
-  favorited) are still shown so the user can re-review via the status filter.
-  Do not hide the only folder under a narrowed root.
-- The Review tab does not auto-load every candidate on open. Users first choose
-  a data root, click `Load Folders`, then choose the exact folder to review from
-  the recursive folder list.
-- Selecting a folder with unmaterialized GIFs imports only that exact folder's
-  direct `.gif` files into `candidate_gifs`; child folders are listed separately
-  and are not imported until selected.
-- `candidate_review.py` uses `PAGE_SIZE=12` for the Gradio gallery.
-- Gallery items use cached static thumbnails under `data/thumbs/candidates/`;
-  full animated GIFs load only in the selected preview pane.
-- Selection uses the current page's `gr.State` item list. Do not reintroduce
-  index math against a freshly fetched unfiltered list, or filtered-page clicks
-  can rate the wrong candidate.
-- Candidate display and feedback require the GIF file to still exist at its
-  original `artifact_path`. If the path changed or the file is missing, the API
-  returns 409 instead of showing or rating stale data.
+- `GET /api/candidates` defaults to `status=candidate`, `limit=24`, `offset=0`. The workbench uses `limit=0` with an exact folder and zero offset to load the entire filtered folder.
+- Order a selected folder by numeric start, end, case-insensitive path and candidate ID before applying pagination. Without a folder, use descending creation time.
+- `Load Folders` scans the chosen root for GIF and WebP files. Selecting a folder materializes its direct children. Keep the current selection after scan failures and let the user revisit rated items through the status filter.
+- Bind selection to the displayed list. Retrying an uncertain rating, favorite or undo must reuse the operation key. Keep context playback separate from saved and exported bounds.
+- See [review and editing](使用手册.md#44-审核与原片精调) and [read-only checks](docs/inspect-review-history.md).
 
 ## Known Gotchas
 
@@ -1031,7 +1020,7 @@ app/ui/
 | Method | Path | Purpose |
 |--------|------|---------|
 | POST | `/api/workbench/search` | Candidate search |
-| GET | `/api/workbench/timeline` | Timeline window |
+| GET | `/api/workbench/candidates/{candidate_id}/timeline` | Timeline for the selected candidate |
 | GET | `/api/workbench/attention` | Attention inbox |
 | POST | `/api/workbench/relinks/scan` | Scan relink opportunities |
 | POST | `/api/workbench/relinks/apply` | Apply relink |
@@ -1045,7 +1034,7 @@ app/ui/
 - Search: <5 s for first page on 10,000 candidates; max 24 items/page.
 - Timeline: max 60 thumbnails per viewport window; paths only, no GIF bytes in API.
 - UI chain: search → select → create collection = 3 primary actions.
-- Lazy loading: gallery thumbnails (`PAGE_SIZE=12`), full GIF only on selection.
+- The workbench requests a full filtered folder and displays cached thumbnails.
 
 ### Smoke Test
 
