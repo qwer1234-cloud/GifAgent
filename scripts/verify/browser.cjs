@@ -1,0 +1,262 @@
+// Optional local UI verification. Only connect to the two servers owned by this run.
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const { chromium } = require('playwright-core')
+
+function launch() {
+  const installed = fs.existsSync(chromium.executablePath())
+  return chromium.launch({
+    headless: true,
+    ...(installed ? { executablePath: chromium.executablePath() } :
+      { channel: process.platform === 'win32' ? 'msedge' : 'chrome' }),
+  })
+}
+
+const [ui, api] = process.argv.slice(2)
+if (ui === '--doctor') {
+  launch().then(async browser => {
+    console.log(browser.version())
+    await browser.close()
+  }).catch(e => { console.error(e.message); process.exitCode = 1 })
+  return
+}
+const runtime = process.cwd()
+const evidence = path.dirname(runtime)
+const report = { status: 'FAIL', actions: [], errors: [] }
+const record = (action, value) => report.actions.push({ action, value })
+for (const url of [ui, api]) assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/)
+assert.match(path.basename(runtime), /^runtime-/)
+assert.equal(process.env.GIFAGENT_SCRIPT_RUNTIME, runtime)
+
+async function checkValue(field, re) {
+  await field.waitFor()
+  for (let i = 0; i < 100; i++) {
+    const value = await field.inputValue()
+    if (re.test(value)) return value
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  assert.match(await field.inputValue(), re)
+}
+
+async function run() {
+  const browser = await launch()
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1050 }, serviceWorkers: 'block' })
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url())
+    if ([ui, api].includes(url.origin) || ['blob:', 'data:'].includes(url.protocol)) return route.continue()
+    return route.abort()
+  })
+  const page = await context.newPage()
+  page.setDefaultTimeout(15000)
+  page.on('pageerror', e => report.errors.push(e.message))
+  const shot = name => page.screenshot({ path: path.join(evidence, name + '.png'), fullPage: true })
+  const tab = name => page.getByRole('tab', { name, exact: true }).click()
+  const button = name => page.getByRole('button', { name, exact: true }).click()
+  const text = name => page.getByRole('textbox', { name, exact: true })
+  async function read(url) {
+    const response = await context.request.get(api + url, { maxRedirects: 0 })
+    assert.equal(response.status(), 200)
+    return response.json()
+  }
+  try {
+    await page.goto(ui, { waitUntil: 'domcontentloaded' })
+    await page.getByText('No items requiring attention.', { exact: true }).waitFor()
+    record('today', 'Empty inbox loaded')
+    await shot('today')
+    await tab('审核')
+    const folder = path.join(runtime, 'data', 'exports', 'adaptive_test')
+    assert.equal(await text('Data Folder').inputValue(), folder)
+    await button('Load Folders')
+    const candidate = text('Candidate ID')
+    const first = await checkValue(candidate, /.+/)
+    const ids = async () => (await read('/api/candidates?status=candidate&folder=' +
+      encodeURIComponent(path.join(folder, 'fixture')))).candidates.map(item => item.candidate_id)
+    const initial = await ids()
+    assert.equal(initial.length, 3)
+    assert.equal(initial[0], first)
+    report.first_candidate = first
+    record('load folder', initial)
+    await shot('review-before')
+    await page.locator('#like-btn').click()
+    const rating = await checkValue(text('Result'), /^Rated: /)
+    record('Like', rating)
+    assert.equal(rating, 'Rated: liked')
+    assert.equal(await candidate.inputValue(), initial[1])
+    const remaining = await ids()
+    assert.deepEqual(remaining, initial.slice(1))
+    record('like and advance', remaining)
+    await shot('review-liked')
+    await page.locator('#undo-btn').click()
+    await checkValue(text('Result'), /^Undo: undone/)
+    assert.deepEqual(await ids(), initial)
+    assert.equal(await candidate.inputValue(), first)
+    record('undo', first)
+    await shot('review-undone')
+
+    await tab('队列')
+    await text('Video Directory').fill(path.join(runtime, 'video'))
+    await page.getByText('定时采样', { exact: true }).click()
+    await button('Start')
+    record('start', await checkValue(text('Result'), /^Created job /))
+    const jobs = await read('/api/tasks/jobs')
+    assert.equal(jobs.length, 1)
+    await text('Job ID').fill(jobs[0].job_id)
+    await button('Cancel Selected')
+    record('cancel', await checkValue(text('Result'), /^Cancellation requested/))
+    await shot('queue-cancel')
+
+    await tab('搜索')
+    await button('Search')
+    await page.getByText(/^3 results/).waitFor()
+    record('search after undo', await page.getByText(/^3 results/).innerText())
+    await page.locator('.ga-search-gallery img').first().click()
+    const spans = page.locator('[data-video-id] .tl-span')
+    await spans.first().waitFor()
+    assert.equal(await spans.count(), 3)
+    await spans.first().click()
+    await page.waitForFunction(() => document.querySelector('#tl-preview img')?.naturalWidth > 0)
+    record('timeline preview', await page.locator('#tl-preview').innerText())
+    await shot('search')
+
+    await tab('合集')
+    await text('Name').fill('Verification set')
+    await button('Create Collection')
+    const collection = await checkValue(text('Collection ID'), /^[0-9a-f]{32}$/)
+    await button('Refresh')
+    await page.getByText(/Refreshed collection .*3 candidates/).waitFor()
+    await button('Freeze')
+    await page.getByText(/Frozen collection /).waitFor()
+    const saved = await read('/api/workbench/collections')
+    assert.equal(saved.length, 1)
+    assert.equal(saved[0].collection_id, collection)
+    assert.equal(saved[0].current_version, 1)
+    assert.equal(saved[0].frozen, 1)
+    const tableRow = page.locator('.ga-collections-table tbody tr').filter({ hasText: collection })
+    assert.equal(await tableRow.locator('td').nth(2).innerText(), '1')
+    assert.equal(await tableRow.locator('td').nth(3).innerText(), '🔒')
+    record('create, refresh and freeze', saved[0])
+    await text('Export Directory').fill(path.join(runtime, 'collection-export'))
+    await button('Export')
+    await page.getByText(/^Exported 3 candidates/).waitFor()
+    const manifest = path.join(runtime, 'collection-export', 'collection_' + collection + '_v1')
+    const exported = JSON.parse(fs.readFileSync(manifest + '.json', 'utf8'))
+    assert.deepEqual(exported.candidates.map(item => item.candidate_id).sort(), [...initial].sort())
+    assert.deepEqual(exported.missing_candidate_ids, [])
+    const pbf = fs.readFileSync(manifest + '.pbf')
+    assert.equal(pbf.toString('ascii', 0, 8), 'GIFPBF01')
+    assert.equal(pbf.readUInt32LE(8), 3)
+    record('export collection', exported.candidates.map(item => item.candidate_id))
+    await shot('collection')
+
+    const seeded = await context.request.post(api + '/_verify/memory')
+    assert.equal(seeded.status(), 200)
+    await tab('搜索')
+    await button('Search')
+    await page.getByText(/^8 results/).waitFor()
+    await page.locator('.ga-search-gallery img').first().click()
+    await page.getByText('Agent 记忆 · 同片建议', { exact: true }).click()
+    await page.getByText(/已选择原片/).waitFor()
+    await button('预览记忆排序')
+    await page.getByText(/已保留原前三名/).waitFor()
+    const cards = page.locator('.ga-memory-gallery img')
+    await cards.first().waitFor()
+    assert.equal(await cards.count(), 5)
+    const url = '/api/workbench/candidates/memory-0-0/agent-memory'
+    const savedOrder = (await read(url)).memory.suggestions
+    assert.deepEqual(savedOrder.map(o => o.original_rank), [1, 2, 3, 5, 4])
+    assert.equal(savedOrder[3].evidence.length, 3)
+    await cards.nth(3).click()
+    await page.getByText(/第 4 名 · 原第 5 名/).waitFor()
+    await page.getByText(/memory-0-4 · 文本/).waitFor()
+    record('memory preserve top 3', savedOrder.map(o => o.original_rank))
+    await shot('memory-protected')
+    await page.getByText('保留原前三名', { exact: true }).click()
+    await cards.first().waitFor({ state: 'hidden' })
+    await button('预览记忆排序')
+    await page.getByText(/第 1 名 · 原第 3 名/).waitFor()
+    const openOrder = (await read(url + '?preserve_top3=false')).memory.suggestions
+    assert.deepEqual(openOrder.map(o => o.original_rank), [3, 5, 2, 1, 4])
+    record('memory compare all', openOrder.map(o => o.original_rank))
+    await shot('memory-open')
+    await button('清除预览')
+    await cards.first().waitFor({ state: 'hidden' })
+    assert.ok(await page.locator('.ga-search-gallery img').count() >= 8)
+    assert.equal((await read(url)).memory.suggestions[0].original_rank, 1)
+
+    await tab('实验室')
+    await button('Refresh Champion')
+    await page.getByText(/No current champion/).first().waitFor()
+    assert.deepEqual(await read('/api/quality/runs'), [])
+    await text('Config ID').fill('fixture-A')
+    await text('Confirmation (must match Config ID)').fill('fixture-B')
+    await button('Promote')
+    record('reject mismatched confirmation', await checkValue(text('Promote Result'), /does not match/))
+    assert.deepEqual(await read('/api/quality/champions/history'), [])
+    record('lab', 'No runs or champion')
+    await shot('lab')
+
+    await tab('设置')
+    const model = page.locator('#config-llm-model textarea, #config-llm-model input')
+    await checkValue(model, /^fixture-model$/)
+    await model.fill('fixture-saved')
+    await button('Save Config')
+    await checkValue(page.locator('#config-status textarea, #config-status input'), /^Saved/)
+    await model.fill('unsaved')
+    await button('Reload from File')
+    await checkValue(model, /^fixture-saved$/)
+    await button('Test LLM Connection')
+    record('test saved model against local stub', await checkValue(text('LLM Test'), /^OK .*fixture-saved.*OK fixture/))
+    await shot('settings-saved')
+
+    await page.goto(api + '/favorite-search')
+    await page.getByText('没有符合条件的本地收藏。', { exact: true }).waitFor()
+    record('favorite search', 'Empty favorites loaded')
+    await shot('favorites')
+    await page.goto(api + '/clip-editor')
+    await page.locator('#path').fill(path.join(runtime, 'video', 'fixture.mp4'))
+    await page.locator('#open').click()
+    await page.locator('#workspace').waitFor()
+    await page.locator('#start').fill('4')
+    await page.locator('#end').fill('6')
+    await page.locator('#label').fill('Verification cut')
+    await page.locator('#context').click()
+    await page.waitForFunction(() => {
+      const video = document.querySelector('#video')
+      return video.currentTime >= 1 && video.currentTime < 4 && !video.paused
+    })
+    const range = await page.locator('#contextRange').innerText()
+    assert.match(range, /1\.000 .* 9\.000/)
+    assert.equal(await page.locator('#start').inputValue(), '4')
+    assert.equal(await page.locator('#end').inputValue(), '6')
+    record('context preview', range)
+    await shot('clip-preview')
+    await page.locator('#save').click()
+    await page.getByText('已保存区间。', { exact: true }).waitFor()
+    const upload = page.waitForResponse(r => r.url().endsWith('/export') && r.request().method() === 'POST')
+    await page.locator('#webp').click()
+    const response = await upload
+    assert.equal(response.status(), 200)
+    report.export = (await response.json()).file_path
+    await page.locator('#result a').waitFor()
+    record('export WebP', await page.locator('#notice').innerText())
+    await shot('clip-export')
+    await page.reload()
+    await page.locator('#list').getByText(/Verification cut/).first().waitFor()
+    record('reload', await page.locator('#list').innerText())
+    assert.deepEqual(report.errors, [])
+    report.status = 'PASS'
+  } catch (err) {
+    report.failure = err.message
+    report.memory_gallery = await page.locator('.ga-memory-gallery').first()
+      .evaluate(el => ({ h: el.clientHeight, count: el.querySelectorAll('img').length,
+                         text: el.innerText.slice(0, 500) }), null, { timeout: 700 }).catch(() => null)
+    await shot('failure').catch(() => {})
+    throw err
+  } finally {
+    fs.writeFileSync(path.join(evidence, 'browser.json'), JSON.stringify(report, null, 2))
+    await browser.close()
+  }
+}
+
+run().catch(error => { console.error(error); process.exitCode = 1 })

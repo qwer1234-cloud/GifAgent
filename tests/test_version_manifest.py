@@ -193,14 +193,36 @@ class TestSmokeTaskEngineScript:
         )
         assert result.returncode == 2
 
-    @pytest.mark.slow
-    def test_smoke_runs_with_tmp_dir(self, tmp_path: Path) -> None:
-        """smoke should pass with a temporary data directory."""
+    @pytest.mark.parametrize("interruptions", [0, 2])
+    def test_smoke_runs_with_tmp_dir(self, tmp_path: Path, interruptions: int) -> None:
+        """The smoke run must reclaim expired leases and leave existing files alone."""
+        existing = {
+            "task_state.db": b"existing database",
+            "task_state.db-wal": b"existing WAL",
+            "task_state.db-shm": b"existing SHM",
+            ".gifagent-runtime.lock": b"existing lock",
+            "smoke_test_video.mp4": b"existing video",
+        }
+        for name, contents in existing.items():
+            (tmp_path / name).write_bytes(contents)
+        args = ["--interruptions", str(interruptions)] if interruptions else []
         result = subprocess.run(
             [sys.executable, str(self.SMOKE_SCRIPT),
-             "--data-dir", str(tmp_path)],
+             "--data-dir", str(tmp_path), *args],
             capture_output=True, text=True, timeout=30,
         )
-        if result.returncode != 0:
-            msg = (result.stderr + result.stdout)[:500]
-            pytest.skip(f"smoke test failed (expected if dependencies missing): {msg}")
+        assert result.returncode == 0, result.stderr + result.stdout
+        assert result.stdout.count("[ok] reclaimed discover") == interruptions
+        assert "[ok] completed discover" in result.stdout
+        assert "[ok] cancelled job" in result.stdout
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == existing
+
+    def test_rejects_negative_interruptions(self, tmp_path: Path) -> None:
+        result = subprocess.run(
+            [sys.executable, str(self.SMOKE_SCRIPT), "--data-dir", str(tmp_path),
+             "--interruptions", "-1"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 2
+        assert "--interruptions" in result.stderr
+        assert not list(tmp_path.iterdir())
