@@ -40,6 +40,8 @@
 4. [命令行入口](../app/pipeline/cli.py)选择模式。直接模式由 [direct.py](../app/pipeline/direct.py)在进程内串联阶段。分阶段模式由 [stage_io.py](../app/pipeline/stage_io.py)管理日志、临时配置、调度和恢复。两者复用 [阶段实现](../app/pipeline/stages/)与清单读写。阶段从声明的上游产物读取输入，产物身份由 [identity.py](../app/task_engine/artifacts/identity.py)计算。
 5. 发现视频 `discover`、采样 `sample`、视觉评分 `vlm`、精采样 `refine`、合成 `synthesize`、排序去重 `rank_dedup` 依次决定后续候选。按片段编码 `gif_clip` 后，`materialize` 汇总多个片段及阶段状态，在导出目录锁内处理发布、结果清单和书签。对照总数时应分别记录候选数、编码成功数、发布数和入库数。
 
+[命令行工作线程](../scripts/task_worker.py)输出的 `Processed N stages` 按本轮实际领取的阶段次数统计，重试会再次计数。初始化、处理取消命令和补做任务推进都可以唤醒其他线程，但不增加这个数。排查疑似重复执行时，对照 `task_stages.attempt_count` 和 `stage.claimed` 事件。成品数量另看发布记录。
+
 ## 数据归属
 
 相对路径以实际运行目录为准。源码目录、安装目录和独立实验目录可能各有同名数据库。

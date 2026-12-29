@@ -721,6 +721,36 @@ def test_parallel_cli_drains_downstream_work_after_slow_stage(repo, video_dir, t
     assert repo.conn.execute("SELECT status FROM task_jobs").fetchone()[0] == "succeeded"
 
 
+@pytest.mark.parametrize("pools", [(1, 1), (1, 2)])
+def test_cli_counts_claims_even_when_each_stage_needs_separate_advancement(
+    repo, video_dir, tmp_path, monkeypatch, capsys, pools,
+):
+    import sys
+    from scripts import task_worker
+
+    job = repo.create_job(CreateJob(
+        directory=str(video_dir),
+        config_json=json.dumps({"task_work_dir": str(tmp_path / "task_work")}),
+    ))
+    initialize_job(repo, job.job_id)
+    adapters = _make_all_adapters(clip_count=1)
+    adapters["gif_clip"] = _make_gif_clip_adapter()
+    # Simulate a worker stopping after commit. The next idle poll must
+    # recover the job and wake the right pool without adding a stage claim.
+    monkeypatch.setattr(TaskWorker, "_try_advance_job", lambda self, stage: None)
+    monkeypatch.setattr(task_worker, "_build_adapters", lambda: adapters)
+    monkeypatch.setattr(task_worker, "_stage_worker_counts", lambda: pools)
+    monkeypatch.setattr(sys, "argv", ["task_worker.py", "--db", str(tmp_path / "task.db")])
+    try:
+        task_worker.main()
+    except SystemExit as done:
+        assert done.code == 0
+    stages = repo.conn.execute("SELECT stage_name, status, attempt_count FROM task_stages").fetchall()
+    assert sorted(tuple(row) for row in stages) == sorted((s, "succeeded", 1) for s in STAGE_NAMES)
+    assert repo.conn.execute("SELECT status FROM task_jobs").fetchone()[0] == "succeeded"
+    assert f"Processed {len(stages)} stages." in capsys.readouterr().out.splitlines()
+
+
 def test_worker_classes_and_adapters_cover_every_stage_once():
     from typing import get_args
 

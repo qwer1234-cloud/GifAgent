@@ -204,6 +204,7 @@ class TaskWorker:
         self._heartbeat_seconds = heartbeat_seconds or max(1, self._lease_seconds // 3)
         self._db_path = db_path
         self._stage_names = tuple(stage_names) if stage_names is not None else None
+        self._stage_claims = 0
         # P1-4: Thread-safe lease-lost flag checked before committing stage results.
         self._lease_lost = False
         self._lease_lock = __import__("threading").Lock()
@@ -211,6 +212,11 @@ class TaskWorker:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    @property
+    def stage_claims(self) -> int:
+        """Number of stage attempts claimed by this worker, including retries."""
+        return self._stage_claims
 
     def run_once(self, now: datetime | None = None) -> bool:
         """Claim one stage, run it, and record the outcome.
@@ -221,9 +227,9 @@ class TaskWorker:
         so jobs stuck in ``needs_attention`` (or another terminal state)
         can still be reset by the normal worker loop.
 
-        Returns ``True`` if a stage was processed or a pending job command
-        was consumed (regardless of success or failure), or ``False`` if no
-        work was available.
+        Return True for any progress, including initialization, commands
+        and interrupted-job recovery. These may schedule work for another
+        worker without claiming a stage here.
         """
         now = now or _utcnow()
 
@@ -247,22 +253,15 @@ class TaskWorker:
                 return True
             return self._resume_interrupted_jobs()
 
-        # 2-8 as before...
+        self._stage_claims += 1
         return self._run_stage(stage, now)
 
     def drain(self) -> int:
-        """Process all available stages (non‑blocking), then return.
-
-        Used by tests and the ``--once`` CLI script.  Does **not** sleep
-        when idle — returns 0 immediately.
-        """
-        count = 0
-        while True:
-            if self.run_once():
-                count += 1
-            else:
-                break
-        return count
+        """Drain all available work and return the number of stages claimed in this call."""
+        before = self.stage_claims
+        while self.run_once():
+            pass
+        return self.stage_claims - before
 
     def run_forever(
         self,
@@ -274,21 +273,19 @@ class TaskWorker:
         When *stop_event* (a ``threading.Event``) is set the method
         exits after finishing its current iteration.
 
-        Returns the total number of stages processed.
+        Return the number of stage attempts claimed in this call.
         """
         import time
 
-        count = 0
+        before = self.stage_claims
         while True:
             if stop_event is not None and stop_event.is_set():
                 break
-            if self.run_once():
-                count += 1
-            else:
+            if not self.run_once():
                 if stop_event is not None and stop_event.is_set():
                     break
                 time.sleep(poll_seconds)
-        return count
+        return self.stage_claims - before
 
     def heartbeat(self, stage_id: str, now: datetime | None = None) -> None:
         """Extend the lease on a running stage.

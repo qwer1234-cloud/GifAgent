@@ -165,11 +165,13 @@ def _drain_class_workers(
     condition = threading.Condition()
     idle: set[str] = set()
     stopped = False
-    completed = 0
+    # Initialization, commands and recovery can make other pools runnable.
+    # Wake them on every such action, but report only real stage claims.
+    progress = 0
     last_work = time.monotonic()
 
-    def _loop(wid: str, names: tuple[str, ...]) -> None:
-        nonlocal stopped, completed, last_work
+    def _loop(wid: str, names: tuple[str, ...]) -> int:
+        nonlocal stopped, progress, last_work
         try:
             with closing(connect_task_db(db_path)) as conn:
                 worker = TaskWorker(
@@ -180,17 +182,17 @@ def _drain_class_workers(
                 while True:
                     with condition:
                         if stopped:
-                            return
+                            return worker.stage_claims
                         idle.discard(wid)
-                        generation = completed
+                        generation = progress
                     worked = worker.run_once()
                     with condition:
                         if worked:
-                            completed += 1
+                            progress += 1
                             idle.clear()
                             last_work = time.monotonic()
                             condition.notify_all()
-                        elif generation == completed:
+                        elif generation == progress:
                             idle.add(wid)
                             # A running stage may enqueue work in another class.
                             # After the grace period, park until the last worker reports.
@@ -198,9 +200,9 @@ def _drain_class_workers(
                             if quiet and len(idle) == len(workers):
                                 stopped = True
                                 condition.notify_all()
-                                return
+                                return worker.stage_claims
                             condition.wait_for(
-                                lambda: stopped or completed != generation,
+                                lambda: stopped or progress != generation,
                                 timeout=None if quiet else 0.2,
                             )
         except BaseException:
@@ -212,14 +214,12 @@ def _drain_class_workers(
     with ThreadPoolExecutor(max_workers=len(workers)) as pool:
         try:
             futures = [pool.submit(_loop, wid, names) for wid, names in workers]
-            for future in futures:
-                future.result()
+            return sum(future.result() for future in futures)
         finally:
             # A failed thread launch or interrupt must release already parked workers.
             with condition:
                 stopped = True
                 condition.notify_all()
-    return completed
 
 
 if __name__ == "__main__":

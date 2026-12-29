@@ -1127,15 +1127,36 @@ class TestTaskWorkerDrain:
         count = worker.drain()
 
         assert count >= 2  # orchestrator may create extra advanced stages
+        assert worker.stage_claims == count
+        assert worker.drain() == 0
         # Verify the stages we explicitly created completed.
         assert stage_status(conn, repo.ensure_stage(video.video_id, "discover", "input-a").stage_id) == "succeeded"
         assert stage_status(conn, repo.ensure_stage(video.video_id, "vlm", "input-b").stage_id) == "succeeded"
 
     def test_returns_zero_when_idle(self, tmp_path: Path):
-        """run_forever on empty DB returns 0."""
+        """An empty queue has no stages to drain."""
         repo, _ = make_repo(tmp_path)
         worker = TaskWorker(repo, "worker-1", {})
         assert worker.drain() == 0
+
+    def test_recovery_wakes_the_loop_without_counting_a_claim(self, tmp_path, monkeypatch):
+        import threading
+
+        repo, conn = make_repo(tmp_path)
+        worker = TaskWorker(repo, "worker-1", {})
+        stop = threading.Event()
+
+        def resume():
+            stop.set()
+            return True
+
+        monkeypatch.setattr(worker, "_resume_interrupted_jobs", resume)
+        try:
+            assert worker.run_forever(stop_event=stop) == 0
+            assert stop.is_set()
+            assert worker.stage_claims == 0
+        finally:
+            conn.close()
 
 
 class TestTaskWorkerHeartbeat:
