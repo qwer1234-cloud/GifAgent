@@ -9,6 +9,7 @@ from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import gradio as gr
 import httpx
@@ -125,8 +126,16 @@ def bind_gallery_selection(
                    concurrency_id=concurrency_id, concurrency_limit=1)
 
 
+class _FavoriteReceipt(str):
+    """Pass the confirmed identity through the existing text-status callbacks."""
+
+    candidate_id: str
+    favorite_id: str
+
+
 def post_review(
     url: str, body: dict[str, str], *, idempotency_key: str | None, undo: bool = False,
+    favorite_candidate_id: str | None = None,
 ) -> str:
     """One HTTP attempt. Never retry an uncertain write with a different key."""
     if idempotency_key:
@@ -135,14 +144,29 @@ def post_review(
         response = httpx.post(url, json=body, timeout=10)
         if response.status_code != 200:
             return f"Error: {response.status_code} - {_format_api_error(response)}"
-        status = response.json()["status"]
+        data = response.json()
+        status = data["status"]
+        headers = getattr(response, "headers", {})
+        if favorite_candidate_id is not None and (
+            status != "favorited" or data.get("candidate_id", favorite_candidate_id) != favorite_candidate_id
+        ):
+            return "Error: 收藏回执与候选不匹配，请核对后重试。"
         if undo:
             if status not in ("undone", "nothing_to_undo"):
                 return "Error: Unexpected undo response"
-            return f"Undo: {status}"
-        if getattr(response, "headers", {}).get("Idempotency-Replayed") == "true":
-            return REPLAYED_RATING
-        return f"Rated: {status}"
+            message = f"Undo: {status}"
+        else:
+            message = REPLAYED_RATING if headers.get("Idempotency-Replayed") == "true" else f"Rated: {status}"
+        favorite_id = headers.get("X-GifAgent-Favorite-Id")
+        candidate = data.get("candidate_id")
+        if not candidate or status not in ("favorited", "undone") or (not undo and not favorite_id):
+            return message
+        receipt = _FavoriteReceipt(message)
+        receipt.candidate_id = candidate
+        # An undo without a verifiable surviving ID can retire its own shortcut
+        # but must not disturb another candidate's reference.
+        receipt.favorite_id = unquote(favorite_id or "")
+        return receipt
     except httpx.TransportError:
         return NO_CONFIRMATION
     except Exception as exc:
@@ -205,6 +229,7 @@ def bind_review_action(
     *,
     queue_receipt: gr.State | None = None,
     saved_note: gr.Textbox | None = None,
+    favorite_event: gr.Textbox | None = None,
 ) -> None:
     """Rotate a client-held receipt only when the browser receives a success.
 
@@ -218,6 +243,7 @@ def bind_review_action(
     state = [queue_receipt] if queue_receipt is not None else []
     # Favorite stores a fixed marker. It must not acknowledge free text.
     note_outputs = [saved_note] if saved_note is not None and action not in ("favorite", "undo") else []
+    favorite_outputs = [favorite_event] if favorite_event is not None and action in ("favorite", "undo") else []
 
     def submit(request: gr.Request, *values: Any) -> tuple[Any, ...]:
         *args, previous = values
@@ -254,6 +280,14 @@ def bind_review_action(
         nonce = hashlib.sha256(key.encode()).hexdigest() if confirmed else gr.skip()
         if note_outputs:
             result = (*result, json.dumps([nonce, *target]) if confirmed else gr.skip())
+        if favorite_outputs:
+            message = result[0]
+            event = gr.skip()
+            if isinstance(message, _FavoriteReceipt) and (
+                action == "undo" or message.candidate_id == target[0]
+            ):
+                event = json.dumps([action, message.candidate_id, message.favorite_id, nonce])
+            result = (str(message), *result[1:], event)
         if queue_receipt is not None:
             # A timed-out POST may have committed. Leave the displayed selection
             # alone but require a fresh queue on the next successful vote.
@@ -261,7 +295,8 @@ def bind_review_action(
         return (*result, updated, nonce)
 
     button.click(
-        fn=submit, inputs=[*inputs, *state, receipt], outputs=[*outputs, *note_outputs, *state, stamp, receipt],
+        fn=submit, inputs=[*inputs, *state, receipt],
+        outputs=[*outputs, *note_outputs, *favorite_outputs, *state, stamp, receipt],
         js=_SUBMIT_NOTE_JS if note_outputs else None,
         concurrency_limit=1, concurrency_id="candidate-rating", trigger_mode="once",
     )

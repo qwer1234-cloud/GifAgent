@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import sqlite3
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +27,7 @@ from app.services.candidate_identity import (
     primary_identity_key,
 )
 from app.services.preference_events import (
-    PairwiseConflict, PreferenceEventService, ReviewConflict, UndoneEventConflict,
+    PairwiseConflict, PreferenceEventService, ReviewConflict, ReviewResult, UndoneEventConflict,
 )
 from app.services.favorites import FavoriteConflict, FavoriteService
 from app.services.gif_naming import parse_clip_filename
@@ -720,13 +722,37 @@ def submit_feedback(
     return FeedbackResponse.model_validate(result)
 
 
+def _favorite_headers(response: Response | None, result: ReviewResult, service: FavoriteService) -> None:
+    """Expose a verified shortcut without changing the committed review response."""
+    if response is None:
+        return
+    if result.replayed:
+        response.headers["Idempotency-Replayed"] = "true"
+    candidate_id = result.get("candidate_id")
+    if not candidate_id:
+        return
+    favorite_id = result.get("favorite_id")
+    try:
+        if result["status"] == "undone":
+            # An ordinary vote on this candidate may leave its favorite intact.
+            favorite_id = service.current_id(candidate_id) or ""
+        elif not favorite_id or (result.replayed and favorite_id != service.current_id(candidate_id)):
+            # A legacy receipt, an undo or a new favorite cannot prove the old identity.
+            return
+    except sqlite3.Error:
+        logger.warning("Could not verify favorite after committed review", exc_info=True)
+        return
+    response.headers["X-GifAgent-Favorite-Id"] = quote(favorite_id, safe="")
+
+
 @router.post("/{candidate_id}/favorite", response_model=FavoriteResponse)
 def favorite_candidate(
     candidate_id: str, body: FavoriteRequest, response: Response = None,  # type: ignore[assignment]
 ):
     """Commit the favorite and its like together, or replay the original response."""
+    service = FavoriteService(get_connection())
     try:
-        result = FavoriteService(get_connection()).review(
+        result = service.review(
             candidate_id, expected_artifact_path=body.expected_artifact_path,
             validate_artifact=_validate_feedback_artifact, idempotency_key=body.idempotency_key,
         )
@@ -738,8 +764,7 @@ def favorite_candidate(
         raise HTTPException(
             status_code=409, detail={"error": "favorite_path_conflict", "message": str(exc)},
         ) from exc
-    if result.replayed and response is not None:
-        response.headers["Idempotency-Replayed"] = "true"
+    _favorite_headers(response, result, service)
     return FavoriteResponse.model_validate(result)
 
 
@@ -748,14 +773,14 @@ def undo_last_action(
     body: UndoRequest | None = None, response: Response = None,  # type: ignore[assignment]
 ):
     """Undo the newest active review once per supplied key, including an empty undo."""
+    conn = get_connection()
     try:
-        result = PreferenceEventService(get_connection()).undo_last_candidate_action(
+        result = PreferenceEventService(conn).undo_last_candidate_action(
             idempotency_key=body.idempotency_key if body else None,
         )
     except ReviewConflict as exc:
         raise _review_conflict(exc) from exc
-    if result.replayed and response is not None:
-        response.headers["Idempotency-Replayed"] = "true"
+    _favorite_headers(response, result, FavoriteService(conn))
     return dict(result)
 
 

@@ -28,6 +28,13 @@ class FavoriteService:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
 
+    def current_id(self, candidate_id: str) -> str | None:
+        """Read the actual owner, including legacy favorites with independent IDs."""
+        row = self.conn.execute(
+            "SELECT favorite_id FROM favorite_gifs WHERE candidate_id=?", (candidate_id,),
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
+
     def favorite(self, candidate_id: str, full_path: str) -> dict[str, str | bool]:
         """Direct callers retain their historical favorite rating and explicit path."""
         _, created = self._save(candidate_id, full_path, None, None)
@@ -59,8 +66,9 @@ class FavoriteService:
         def insert() -> dict[str, str | None]:
             nonlocal created
             candidate = self.conn.execute(
-                """SELECT source_video_sha256, artifact_path, scenario_keys_json
-                   FROM candidate_gifs WHERE candidate_id=?""", (candidate_id,),
+                """SELECT c.source_video_sha256, c.artifact_path, c.scenario_keys_json, f.favorite_id
+                   FROM candidate_gifs c LEFT JOIN favorite_gifs f ON f.candidate_id=c.candidate_id
+                   WHERE c.candidate_id=?""", (candidate_id,),
             ).fetchone()
             if candidate is None:
                 raise LookupError(f"Candidate {candidate_id} not found")
@@ -84,7 +92,11 @@ class FavoriteService:
                     note="favorite" if rating == "like" else None,
                     update_candidate_status=False, created_at=now,
                 )
-            return {"candidate_id": candidate_id, "status": "favorited", "full_path": path}
+            # Persist identity in the existing transaction receipt. The public JSON
+            # body remains the original three fields, even for old receipts.
+            favorite_id = _favorite_id(event_id) if created else candidate["favorite_id"]
+            return {"candidate_id": candidate_id, "status": "favorited",
+                    "full_path": path, "favorite_id": favorite_id}
 
         result = service._apply_review(key, ("favorite", candidate_id, supplied_path), insert)
         if created:

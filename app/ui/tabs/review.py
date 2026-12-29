@@ -57,12 +57,41 @@ RATING_STATUS = {
 # ---------------------------------------------------------------------------
 
 
+_SOURCE_LINKS = (
+    "[原片精调与补标]({api}/clip-editor{query})　·　"
+    "[用这条收藏找相似片段]({api}/favorite-search{query})"
+)
+
+
 def _source_review_links(candidate_id: str | None) -> str:
     query = "?" + urlencode({"candidate_id": candidate_id.strip()}) if candidate_id and candidate_id.strip() else ""
-    return (
-        f"[原片精调与补标]({API_BASE}/clip-editor{query})　·　"
-        f"[用这条收藏找相似片段]({API_BASE}/favorite-search{query})"
-    )
+    return _SOURCE_LINKS.format(api=API_BASE, query=query)
+
+
+# Resolve the current selection locally. A late HTTP response for an earlier
+# selection must not overwrite the links shown with the new preview.
+def _current_links_js() -> str:
+    template = _SOURCE_LINKS.format(api=API_BASE, query="{query}")
+    return """candidate => {
+    const id = (candidate || '').trim();
+    const query = id ? '?' + new URLSearchParams({candidate_id: id}) : '';
+    return [""" + json.dumps(template) + """.replaceAll('{query}', query)];
+}"""
+
+
+def _recent_favorite_js() -> str:
+    return """(event, previous) => {
+    let reference = previous ? JSON.parse(previous) : null;
+    if (event) {
+        const [action, candidate_id, favorite_id] = JSON.parse(event);
+        if (action === 'favorite' && favorite_id) reference = {candidate_id, favorite_id};
+        if (action === 'undo' && reference?.candidate_id === candidate_id &&
+                reference.favorite_id !== favorite_id) reference = null;
+    }
+    if (!reference) return ['', ''];
+    const href = """ + json.dumps(API_BASE + "/favorite-search?") + """ + new URLSearchParams(reference);
+    return [JSON.stringify(reference), '[用刚收藏的片段找相似](' + href + ')'];
+}"""
 
 
 def _ensure_candidate_thumbnail(candidate_id: str, artifact_path: str) -> str | None:
@@ -339,7 +368,7 @@ def favorite_candidate(
     payload = {"expected_artifact_path": expected_artifact_path} if expected_artifact_path else {}
     return post_review(
         f"{API_BASE}/api/candidates/{candidate_id.strip()}/favorite",
-        payload, idempotency_key=idempotency_key,
+        payload, idempotency_key=idempotency_key, favorite_candidate_id=candidate_id.strip(),
     )
 
 
@@ -769,9 +798,13 @@ def build_review_tab() -> dict:
             gr.Markdown("## Rate")
             selected_label = gr.Textbox(label="Selected", interactive=False)
             candidate_id_input = gr.Textbox(label="Candidate ID", placeholder="Click GIF to select...")
-            source_links = gr.Markdown(_source_review_links(None))
-            candidate_id_input.change(_source_review_links, candidate_id_input, source_links,
-                                      queue=False, show_progress="hidden")
+            with gr.Row(elem_id="review-links"):
+                source_links = gr.Markdown(_source_review_links(None), elem_id="review-source-links",
+                                           scale=2, min_width=290)
+                recent_favorite = gr.Markdown("", elem_id="recent-favorite",
+                                             scale=1, min_width=160, min_height="1lh")
+            candidate_id_input.change(fn=None, inputs=candidate_id_input, outputs=source_links,
+                                      js=_current_links_js(), queue=False, show_progress="hidden")
             selected_preview = gr.Image(
                 label="Selected GIF",
                 interactive=False,
@@ -850,10 +883,16 @@ def build_review_tab() -> dict:
 
     receipt = gr.Textbox(value="", visible=False, interactive=False)
     saved_note = bind_note_drafts(candidate_id_input, note_input, selected_artifact_path_state)
+    favorite_event = gr.Textbox(value="", visible=False, interactive=False)
+    recent_reference = gr.Textbox(value="", visible=False, interactive=False)
+    favorite_event.change(
+        fn=None, inputs=[favorite_event, recent_reference], outputs=[recent_reference, recent_favorite],
+        js=_recent_favorite_js(), queue=False, show_progress="hidden",
+    )
     queue_receipt = gr.State(value="")
     bind_review_action(
         undo_btn, "undo", _ordered_action(undo_and_refresh, undo=True), receipt, stamp,
-        queue_receipt=queue_receipt,
+        queue_receipt=queue_receipt, favorite_event=favorite_event,
         inputs=[page_slider, filter_dropdown, folder_dropdown, review_root_input, order_state],
         outputs=[
             feedback_output, gallery, info_text, page_slider,
@@ -868,7 +907,7 @@ def build_review_tab() -> dict:
     ):
         bind_review_action(
             button, action, _ordered_action(rate_and_advance), receipt, stamp,
-            queue_receipt=queue_receipt, saved_note=saved_note,
+            queue_receipt=queue_receipt, saved_note=saved_note, favorite_event=favorite_event,
             inputs=[
                 candidate_id_input, note_input, selected_artifact_path_state,
                 page_slider, filter_dropdown, folder_dropdown, review_root_input,
@@ -891,6 +930,7 @@ def build_review_tab() -> dict:
         "filter_dropdown": filter_dropdown,
         "page_slider": page_slider,
         "candidate_id_input": candidate_id_input,
+        "recent_favorite": recent_favorite,
         "selected_label": selected_label,
         "selected_preview": selected_preview,
         "next_preview_preload": next_preview_preload,

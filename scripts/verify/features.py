@@ -48,7 +48,7 @@ FEATURES = {
     ),
     "review": Feature(
         "审核 → 时间顺序与推荐 → 评分、收藏、撤销", "app/ui/tabs/review.py",
-        "默认按时间，可切回原位置，草稿按候选隔离，评分后自动前进，重试不重复写，撤销恢复候选",
+        "默认按时间，可切回原位置，草稿按候选隔离，评分重试不重复写，收藏后前进且能用刚收藏的片段找相似",
         ("test_review*.py", "test_active_review*.py", "test_candidate_review*.py", "test_candidates_api.py",
          "test_candidate_identity.py", "test_candidate_materialization.py", "test_candidate_preview_paths.py",
          "test_favorite_review.py", "test_favorite_correction_recovery.py", "test_ui_refresh.py"),
@@ -94,6 +94,16 @@ FEATURES = {
         "任务重新鉴权、忘记不删任务、排除同源反馈、原前三顺序默认保留，预览不写库",
         ("agent", "test_agent_memory*.py", "test_preference_read_dependencies.py",
          "test_review_vector_selection.py", "task_engine/test_execution*.py"),
+    ),
+    "lighthouse-timing": Feature(
+        "离线诊断 → Lighthouse 首跑与复跑", "scripts/lighthouse_timing.py",
+        "只用合成视频与模型替身核对采样结果、阶段耗时和失败边界",
+        ("test_lighthouse_timing.py", "test_lighthouse_union_pipeline.py"),
+    ),
+    "preference-replay": Feature(
+        "离线诊断 → 收藏与普通喜欢分开验证", "scripts/preference_replay/__main__.py",
+        "固定候选，排除同源与未完成历史，保护原分前三，分别核对收藏和普通喜欢的进出",
+        ("test_preference_replay.py", "test_agent_memory.py"),
     ),
     "release": Feature(
         "发布前检查与恢复", "scripts/package_exe.py", "仅运行隔离的打包契约测试，不构建或替换安装版",

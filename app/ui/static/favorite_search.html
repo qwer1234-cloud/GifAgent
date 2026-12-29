@@ -170,7 +170,14 @@ function selectFavorite(row) {
   reflectSelection();
   updateRun();
 }
-$("reference-preview").onerror = () => notice("selection-status", "收藏动图无法读取，可重新选择本地收藏。", true);
+$("reference-preview").onerror = () => {
+  reference = null;
+  $("reference-preview").hidden = true;
+  $("reference-name").textContent = "请选择一条收藏";
+  $("reference-source").textContent = "";
+  reflectSelection(); updateRun();
+  notice("selection-status", "收藏动图无法读取，请刷新页面或重新选择本地收藏。", true);
+};
 async function loadFavorites(nextOffset) {
   const version = ++listVersion;
   $("previous").disabled = $("next").disabled = true;
@@ -360,18 +367,24 @@ async function initialize() {
   if (workbench) { $("back").href = workbench; $("back").hidden = false; }
   loadFavorites(0);
   const id = params.get("job"), favoriteId = params.get("favorite_id"), candidateId = params.get("candidate_id");
-  if (favoriteId || candidateId) {
+  const linked = favoriteId !== null || candidateId !== null;
+  if (linked) {
     try {
+      if (favoriteId === "" || candidateId === "") throw new Error("收藏链接不完整，请重新选择收藏。");
       const record = await json(favoriteId ? favoriteUrl(favoriteId) : api + "/favorites/by-candidate/" + encodeURIComponent(candidateId));
+      if ((favoriteId && record.favorite_id !== favoriteId) || (candidateId && record.candidate_id !== candidateId))
+        throw new Error("收藏与候选不匹配，请重新选择收藏。");
       if (!reference) selectFavorite(record);
-    } catch (error) { notice("selection-status",error.message,true); }
+    } catch (error) {
+      if (!reference) notice("selection-status",error.message + " 可刷新页面重试。",true);
+    }
   }
   if (id && !activeJob) {
     activeJob = id;
     try {
       const job = await json(jobUrl(id));
       $("video-path").value = job.video_path; $("top-k").value = job.top_k;
-      if (!reference && job.result) selectFavorite(job.result.favorite);
+      if (!reference && !linked && job.result) selectFavorite(job.result.favorite);
       renderState(job);
     } catch (error) { notice("search-status",error.message,true); }
   }

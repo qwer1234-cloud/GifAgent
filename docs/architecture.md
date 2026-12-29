@@ -32,6 +32,8 @@
 
 工作台与旧版候选审核页共用[备注草稿与操作回执](../app/ui/review_actions.py)。草稿保存在浏览器当前页面，按候选 ID 和文件路径区分。收到普通评分成功回执时，只清理该次提交的草稿。收藏沿用固定标记，不能消费普通评分的备注。
 
+工作台的「用刚收藏的片段找相似」保留最近一次确认的候选 ID 和收藏 ID。当前候选的精调与检索链接继续跟随选中项。[收藏服务](../app/services/favorites.py)将收藏 ID 放进该次操作的幂等回执，[候选接口](../app/routers/candidates.py)通过可选响应头 `X-GifAgent-Favorite-Id` 传递标识，保留原有 JSON 响应。撤销时按实际剩余的收藏核对，旧回执缺少标识时跳过恢复。[检索页](../app/ui/static/favorite_search.html)同时拿到两种 ID 时会检查二者是否匹配。仅打开入口不会创建检索任务。
+
 审核选中候选后，[原片精调](../app/routers/clip_edits.py)根据候选和来源记录确定文件。来源重关联、修订号检查与 CSV 交换由[区间服务](../app/services/clip_edits.py)处理。浏览器向前后各扩三秒时只改变播放范围。保存写 `clip_edit_segments`，导出则将当前选区交给[共用导出函数](../app/pipeline/clip_export.py)。两者独立，均保留候选的原始区间。
 
 [编辑页](../app/ui/clip_editor_page.py)在保存成功或点选历史记录时，将当前地址更新为记录所属的 `candidate_id` 或 `source_id` 与 `edit_id`。刷新时核对来源和候选。带有明确编辑 ID 的链接失效时提示重新选择，避免用默认区间继续导出。仅调整尚未保存的输入值不会创建新记录。
@@ -96,11 +98,15 @@ $py = '.\.venv\Scripts\python.exe'
 | 依赖边界、UI 请求与 API 路由是否一致 | `check` | 出错的文件、行号、实际方法和已注册方法 |
 | 这次操作是否按预期改变了数据 | `check review editor` 等 | `tests.xml`、`tests.log` 和 `blocked.log`。按功能选择只覆盖所列测试 |
 | 页面是否真的可操作 | `ui` | `ui/browser.json`、截图、`ui/state.json`、`ui/selection.webp`。中途失败先查 `ui/ui.log` 和 `ui/failure.png` |
+| 首跑采样时间如何分摊 | `check lighthouse-timing` | [诊断说明](lighthouse-timing.md)与合成视频的分块、取帧、重试及首跑对照 |
+| 推荐对收藏与普通喜欢的影响是否不同 | `check preference-replay` | [离线对照](preference-evaluation.md)的合成夹具、同源与时间隔离、逐项进出和等时长比较 |
 | 当前工作树整体是否通过 | `full` | 同一源码副本上的全量测试、`mypy.log`、页面证据与完整性检查 |
 
 `check`、`ui` 和 `full` 从 Git 列出的已跟踪及未忽略新增文件中复制应用、脚本、测试、配置和验证入口。副本不带运行数据、安装版、模型或备份。程序退出时清理本次临时副本，证据保留在命令打印的 `scratch/verify_*`。报告的 `head` 是参考提交，`source_sha256` 对应 `files.json` 列出的实际文件。退出码 0 表示已选检查通过，1 表示检查失败，2 表示环境不满足、存在跳过或源码变化等情况。
 
-浏览器检查使用独立端口、临时 SQLite、合成媒体和本地模型替身。对照 `review-timeline.png` 与 `review-recommended.png` 和 `ui/state.json` 可以核对返回位置、备注、键盘评分目标与撤销。精调会在刷新前后分别导出 WebP，比对字节并检查同值保存只有一条记录。队列页检查创建与取消请求，任务执行由独立测试覆盖。离线审计针对加载了钩子的 Python 进程，不能代替系统级网络隔离。真实模型质量、保留验证集、外部播放器、安装版及发布仍须单独验收。
+浏览器检查使用独立端口、临时 SQLite、合成媒体和本地模型替身。对照 `review-timeline.png` 与 `review-recommended.png` 和 `ui/state.json` 可以核对返回位置、备注、键盘评分目标与撤销。`review-favorite.png` 显示自动前进后的当前候选，`favorite-reference.png` 显示上一张已收藏的参考图。撤销普通评分后入口应保留，撤销该收藏后入口和关联记录都应移除。
+
+精调会在刷新前后分别导出 WebP，比对字节并检查同值保存只有一条记录。队列页检查创建与取消请求，任务执行由独立测试覆盖。离线审计针对加载了钩子的 Python 进程，不能代替系统级网络隔离。真实模型质量、保留验证集、外部播放器、安装版及发布仍须单独验收。
 
 ### 单项排错
 
