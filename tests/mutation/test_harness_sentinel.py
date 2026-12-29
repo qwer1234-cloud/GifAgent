@@ -30,6 +30,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_sentinel_mutant_killed_and_pytest_imports_sandbox_copy(tmp_path):
+    # A surrounding checkout (or a user's home) may have its own pytest
+    # configuration. The nested run must never collect from that parent.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(
+        "raise RuntimeError('unexpected parent collection')\n", encoding="utf-8",
+    )
     result = mh.run_sentinel(
         repo_root=REPO_ROOT, sandbox_root=tmp_path / "sandbox", timeout=180
     )

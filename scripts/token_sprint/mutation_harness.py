@@ -264,6 +264,10 @@ def create_sandbox(repo_root: Path, dest: Path) -> Path:
         shutil.copytree(
             repo_root / "tests", dest / "tests", ignore=_ignore_tests_tree, dirs_exist_ok=True
         )
+    # Anchor both the direct pytest probe and Cosmic Ray in this sandbox.
+    # Otherwise pytest can inherit config and walk unrelated temporary files
+    # all the way up to the user's home directory.
+    (dest / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (dest / "mutation_boot.py").write_text(MUTATION_BOOT_PLUGIN, encoding="utf-8")
     return dest
 
