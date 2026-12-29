@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -36,6 +38,37 @@ pytest.importorskip("langchain_core")
 from app.agent.task_tools import build_task_tools  # noqa: E402
 
 NAMESPACE = "demo-ns"
+
+
+def test_documented_synthetic_demo_works_without_model_files_or_keys(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "scripts/demo_task_tools.py"
+    root = tmp_path / "demo"
+    env = dict(os.environ, LIGHTHOUSE_PYTHON=str(tmp_path / "no-model-runtime.exe"))
+    for key in ("DEMO_LLM_API_KEY", "OPENAI_API_KEY", "GIFAGENT_LIBRARY_INGEST"):
+        env.pop(key, None)
+    cmd = [sys.executable, "-B", str(script), "--synthetic", "--work-root", str(root)]
+    result = subprocess.run(cmd, env=env, capture_output=True, timeout=180)
+    assert result.returncode == 0, (result.stdout + result.stderr).decode("utf-8", "replace")[-3000:]
+    assert b"total=1 complete=True" in result.stdout
+    assert b"file_available=True integrity=verified" in result.stdout
+    assert b"second query: total=1" in result.stdout and b"available=0" in result.stdout
+    assert (root / "task_state.db").is_file()
+    assert not any((root / folder).exists() for folder in ("src", "exports", "task_work"))
+
+
+def test_demo_rejects_an_existing_workload_before_creating_media(tmp_path, monkeypatch):
+    from scripts import demo_task_tools
+
+    existing = tmp_path / "src" / "note.txt"
+    existing.parent.mkdir()
+    existing.write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["demo", "--synthetic", "--work-root", str(tmp_path)])
+    monkeypatch.setattr(demo_task_tools, "_create_synthetic_video", lambda *_: pytest.fail("unsafe root"))
+    with pytest.raises(SystemExit) as error:
+        demo_task_tools.main()
+    assert error.value.code == 2
+    assert existing.read_text(encoding="utf-8") == "keep"
+    assert not (tmp_path / "task_state.db").exists()
 
 
 # ---------------------------------------------------------------------------

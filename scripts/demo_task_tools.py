@@ -9,7 +9,7 @@ isolated database and queries status/results through the tools.
 Usage::
 
     python scripts/demo_task_tools.py --synthetic
-    python scripts/demo_task_tools.py --work-root C:\\temp\\demo --keep
+    python scripts/demo_task_tools.py --synthetic --work-root C:\\temp\\demo --keep
 
 Requires FFmpeg for the synthetic video.  The demo never touches the
 production task queue, library database or desktop export destination.
@@ -69,9 +69,9 @@ def _start_controlled_stubs() -> tuple[object, object, str, str]:
     chain can complete anywhere FFmpeg exists.
     """
     import json
-    import socket
     import threading
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler
+    from scripts.verify.loopback import http_stub
 
     vlm_payload = {
         "response": json.dumps(
@@ -103,14 +103,12 @@ def _start_controlled_stubs() -> tuple[object, object, str, str]:
         def __init__(self, payload: dict):
             self.payload = payload
             self.requests: list[str] = []
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.bind(("127.0.0.1", 0))
-            self.port = sock.getsockname()[1]
-            sock.close()
             stub = self
 
             class _Handler(BaseHTTPRequestHandler):
                 def _handle(self):
+                    # Drain the request body before replying, including image payloads.
+                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
                     stub.requests.append(self.path)
                     body = json.dumps(stub.payload).encode("utf-8")
                     self.send_response(200)
@@ -128,7 +126,8 @@ def _start_controlled_stubs() -> tuple[object, object, str, str]:
                 def log_message(self, *args):
                     pass
 
-            self._server = HTTPServer(("127.0.0.1", self.port), _Handler)
+            self._server = http_stub(_Handler)
+            self.port = self._server.server_port
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
         def start(self):
@@ -146,10 +145,7 @@ def _start_controlled_stubs() -> tuple[object, object, str, str]:
 
 
 def _demo_config(work_base: Path, export_base: Path, vlm_base_url: str, llm_base_url: str) -> dict:
-    """Minimal demo config.  The demo does NOT call real models: the VLM
-    endpoint is left as a placeholder so the chain demonstrates the
-    submission/query wiring only when a real or stubbed endpoint is
-    provided by the host via ``--vlm-base-url`` / ``--llm-base-url``."""
+    """Freeze the synthetic job independently of installed optional models."""
     return {
         "task_work_dir": str(work_base),
         "export_base_dir": str(export_base),
@@ -161,6 +157,8 @@ def _demo_config(work_base: Path, export_base: Path, vlm_base_url: str, llm_base
             "launch_mode": "none",
         },
         "adaptive": {
+            "sampling_mode": "timed",
+            "ranking_mode": "base",
             "sample_interval": 2,
             "max_duration": 20,
             "worthiness_threshold": 0.5,
@@ -176,7 +174,7 @@ def _demo_config(work_base: Path, export_base: Path, vlm_base_url: str, llm_base
             "refine_threshold": 0.6,
             "refine_radius": 1,
             "refine_interval": 1,
-            "gif_fps": 24,
+            "gif_fps": 25,
             "gif_max_width": 720,
             "embedding_dedup_enabled": False,
             "temporal_dedup_enabled": True,
@@ -252,7 +250,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--work-root", type=Path, default=None,
-        help="explicit root for the isolated demo (default: TemporaryDirectory)",
+        help="new or empty directory for the isolated demo",
     )
     parser.add_argument("--keep", action="store_true", help="keep the demo root")
     parser.add_argument(
@@ -280,10 +278,14 @@ def main() -> int:
         print("This demo requires langchain-core: uv sync --group agent")
         return 2
 
-    tmp_root: Path | None = None
+    tmp_root: tempfile.TemporaryDirectory[str] | None = None
     if args.work_root is not None:
         root = args.work_root.resolve()
         root.mkdir(parents=True, exist_ok=True)
+        if any(root.iterdir()):
+            parser.error("--work-root must be a new or empty directory")
+    elif args.keep:
+        root = Path(tempfile.mkdtemp(prefix="gifagent-demo-"))
     else:
         tmp_root = tempfile.TemporaryDirectory(prefix="gifagent-demo-")
         root = Path(tmp_root.name)
@@ -297,6 +299,9 @@ def main() -> int:
     # Isolation: point the runtime at the demo database only.
     os.environ["GIFAGENT_TASK_DB"] = str(db_path)
     os.environ["GIFAGENT_LIBRARY_DB"] = str(root / "library.db")
+    # Publishing and reading a task snapshot does not require a library
+    # embedding. Keep the demo independent of any host Ollama setup.
+    os.environ["GIFAGENT_LIBRARY_INGEST"] = "0"
 
     # Never trigger the real desktop export sync from the demo.
     import app.task_engine.orchestrator as orch
@@ -312,6 +317,8 @@ def main() -> int:
         vlm_base_url, llm_base_url = args.vlm_base_url, args.llm_base_url
         print(f"[demo] using host-provided endpoints (no stubs)")
     else:
+        # Do not pass a host credential to the local fixture.
+        os.environ["DEMO_LLM_API_KEY"] = "isolated-demo-placeholder"
         vlm_stub, llm_stub, vlm_base_url, llm_base_url = _start_controlled_stubs()
         print(
             "[demo] controlled VLM/LLM stubs started (no real models or "
@@ -368,7 +375,7 @@ def main() -> int:
     processed = _drain_worker(db_path, job_id)
     print(f"[demo] worker processed stage runs: {processed}")
     if vlm_stub is not None:
-        print(f"[demo] controlled stub requests: vlm={len(vlm_stub.requests)}")
+        print(f"[demo] controlled stub requests: vlm={len(vlm_stub.requests)} llm={len(llm_stub.requests)}")
 
     view = by_name["get_job_status"].invoke({"job_id": job_id})
     data = view["data"]
@@ -400,10 +407,9 @@ def main() -> int:
     after = by_name["get_job_results"].invoke({"job_id": job_id})
     adata = after["data"]
     print(
-        "[demo] after deleting source/export/work dirs: "
+        "[demo] second query: "
         f"total={adata['total']} operation_id={after['operation_id']}"
-        f" all_available="
-        f"{all(i['file_available'] is False for i in adata['items'])}"
+        f" available={sum(i['file_available'] is True for i in adata['items'])}"
     )
 
     exit_code = 0
@@ -411,6 +417,14 @@ def main() -> int:
         print(f"[demo] job did not reach succeeded (status={adata['job_status']})")
         exit_code = 1
     if vlm_stub is not None:
+        if (not vlm_stub.requests or not llm_stub.requests or not pdata["results_complete"]
+                or not pdata["items"] or pdata["issues"]
+                or not all(i["file_available"] and i["integrity"] == "verified" for i in pdata["items"])
+                or adata["result_snapshot_id"] != pdata["result_snapshot_id"]
+                or adata["total"] != pdata["total"]
+                or any(i["file_available"] != args.no_cleanup_media for i in adata["items"])):
+            print("[demo] synthetic result verification failed")
+            exit_code = 1
         vlm_stub.stop()
     if llm_stub is not None:
         llm_stub.stop()

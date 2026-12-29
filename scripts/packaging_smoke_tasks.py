@@ -36,15 +36,6 @@ from PIL import Image
 
 orch.request_background_sync = lambda: None
 vlm, llm, vlm_url, llm_url = _start_controlled_stubs()
-# Consume HTTP request bodies before replying so localhost test endpoints do
-# not reset sockets with unread image payloads on Windows.
-for stub in (vlm, llm):
-    handler = stub._server.RequestHandlerClass
-    original = handler._handle
-    def handle_drained(self, original=original):
-        self.rfile.read(int(self.headers.get('Content-Length', '0')))
-        return original(self)
-    handler._handle = handle_drained
 started_at = time.monotonic()
 try:
     cfg = _demo_config(run / 'work', run / 'exports', vlm_url, llm_url)

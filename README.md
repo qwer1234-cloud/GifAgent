@@ -556,9 +556,11 @@ result = tools_by_name["extract_clip"].invoke({
 使用方式：
 
 ```bash
-uv sync --group agent            # 安装可选 langchain-core（API/Worker 导入路径不需要它）
-uv run python scripts/demo_task_tools.py --synthetic   # 全隔离演示（临时库 + 合成视频 + 受控 stub）
+uv sync --locked --group agent
+uv run --locked --group agent python scripts/demo_task_tools.py --synthetic
 ```
+
+演示使用临时库、FFmpeg 合成视频、定时采样、基础排序和本地模型替身。它会在清理演示媒体后再次查询结果，验证快照仍可读。需要查看媒体时，请加 `--keep --no-cleanup-media`。指定 `--work-root` 时使用新目录或空目录，以保护已有文件。
 
 ```python
 from app.agent.task_tools import build_task_tools
